@@ -154,6 +154,7 @@ final class GenshinLauncherState: ObservableObject {
     // UI & process state
     @Published var selectedTab: GenshinTab = .home
     @Published var apkValidation: ApkValidation = .none
+    @Published var isScanningAPK: Bool = false
     @Published var isDropTargeted: Bool = false
     @Published var isRunning: Bool = false
     @Published var lastExitStatus: Int32? = nil
@@ -172,6 +173,7 @@ final class GenshinLauncherState: ObservableObject {
     private let defaults = UserDefaults.standard
     private let maxLogLines = 1500
     private var isLoading = true
+    private var scanToken = 0
 
     init() {
         self.gpuName = MTLCreateSystemDefaultDevice()?.name ?? "Apple Silicon GPU"
@@ -198,10 +200,18 @@ final class GenshinLauncherState: ObservableObject {
 
         self.isLoading = false
 
-        // Auto-discover Bilibili Genshin APK in ~/Downloads if none saved or saved path vanished
+        // Auto-discover Bilibili Genshin APK in ~/Downloads if none saved or saved path vanished.
+        // Enumerating Downloads on the main thread can block launch for a long time (huge or
+        // cloud/FUSE-backed folders, or a pending TCC prompt), so scan on a background queue.
         if apkPath.isEmpty || !FileManager.default.fileExists(atPath: apkPath) {
-            if let found = Self.scanDownloadsForGenshinAPK() {
-                self.apkPath = found
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                guard let found = Self.scanDownloadsForGenshinAPK() else { return }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if self.apkPath.isEmpty || !FileManager.default.fileExists(atPath: self.apkPath) {
+                        self.apkPath = found
+                    }
+                }
             }
         }
         validateAPK()
@@ -254,13 +264,17 @@ final class GenshinLauncherState: ObservableObject {
         ].compactMap { $0 }
 
         var candidates: [(URL, Date)] = []
+        // Bound the scan so a slow mount cannot keep a worker busy indefinitely.
+        let deadline = Date().addingTimeInterval(3)
         for dir in searchDirs {
+            guard Date() < deadline else { break }
             guard let items = try? fm.contentsOfDirectory(
                 at: dir,
                 includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
                 options: [.skipsHiddenFiles]
             ) else { continue }
             for url in items where url.pathExtension.lowercased() == "apk" {
+                guard Date() < deadline else { break }
                 let name = url.lastPathComponent.lowercased()
                 let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
                 let size = vals?.fileSize ?? 0
@@ -275,10 +289,29 @@ final class GenshinLauncherState: ObservableObject {
     }
 
     func autoScanAPK() {
-        if let found = Self.scanDownloadsForGenshinAPK() {
-            apkPath = found
-        } else {
-            alertMessage = "未在「下载」或「桌面」目录自动发现原神 B服安装包（ys_*.apk）。\n\n请手动点击「选择 APK」指定文件，或点击「下载 B服官方 APK」前往 B站游戏中心获取。"
+        guard !isScanningAPK else { return }
+        isScanningAPK = true
+        scanToken += 1
+        let token = scanToken
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let found = Self.scanDownloadsForGenshinAPK()
+            DispatchQueue.main.async {
+                guard let self, self.scanToken == token else { return }
+                self.isScanningAPK = false
+                if let found {
+                    self.apkPath = found
+                } else {
+                    self.alertMessage = "未在「下载」或「桌面」目录自动发现原神 B服安装包（ys_*.apk）。\n\n请手动点击「选择 APK」指定文件，或点击「下载 B服官方 APK」前往 B站游戏中心获取。"
+                }
+            }
+        }
+
+        // The directory call itself can block behind a pending TCC prompt; never leave the UI stuck.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+            guard let self, self.scanToken == token, self.isScanningAPK else { return }
+            self.isScanningAPK = false
+            self.alertMessage = "扫描超时：下载目录响应缓慢（可能需要授予「下载文件夹」访问权限）。\n\n请点击「选择 APK」手动指定文件。"
         }
     }
 
@@ -303,10 +336,12 @@ final class GenshinLauncherState: ObservableObject {
             p.standardOutput = pipe
             p.standardError = Pipe()
             var output = ""
+            var zipStatus: Int32 = -1
             do {
                 try p.run()
                 let data = pipe.fileHandleForReading.readDataToEndOfFile()
                 p.waitUntilExit()
+                zipStatus = p.terminationStatus
                 output = String(data: data, encoding: .utf8) ?? ""
             } catch {
                 DispatchQueue.main.async {
@@ -328,7 +363,9 @@ final class GenshinLauncherState: ObservableObject {
             }
 
             let result: ApkValidation
-            if !hasArm64Yuanshen {
+            if zipStatus != 0 || output.isEmpty {
+                result = .invalid(reason: "无法读取 APK 压缩结构（文件可能已损坏或不是 APK）")
+            } else if !hasArm64Yuanshen {
                 result = .invalid(reason: "非原神 ARM64 安装包（缺少 libyuanshen.so）")
             } else if hasBiliSDK {
                 result = .validBilibili(version: version)
@@ -925,7 +962,11 @@ struct HomeTabView: View {
 
                         HStack(spacing: 8) {
                             Button { state.pickAPK() } label: { Label("选择 APK...", systemImage: "folder") }
-                            Button { state.autoScanAPK() } label: { Label("自动扫描下载目录", systemImage: "magnifyingglass") }
+                            Button { state.autoScanAPK() } label: {
+                                Label(state.isScanningAPK ? "扫描中…" : "自动扫描下载目录",
+                                      systemImage: state.isScanningAPK ? "hourglass" : "magnifyingglass")
+                            }
+                            .disabled(state.isScanningAPK)
                             Spacer()
                             Button { state.openBilibiliDownloadPage() } label: {
                                 Label("下载官方 B服 APK", systemImage: "arrow.down.circle")
