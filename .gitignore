@@ -1,0 +1,21 @@
+# Build artifacts & release outputs
+build/
+dist/
+*.dmg
+*.app/
+*.sha256
+*.icns
+
+# Upstream vendor checkout & runtime assets (populated by scripts/apply-husk-patch.sh)
+vendor/
+runtime/
+
+# Proprietary game packages & user data (NEVER commit!)
+*.apk
+*.obb
+data/
+java_data*/
+
+# macOS metadata
+.DS_Store
+*.log
