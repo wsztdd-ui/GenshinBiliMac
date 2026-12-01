@@ -157,6 +157,8 @@ final class GenshinLauncherState: ObservableObject {
     @Published var isScanningAPK: Bool = false
     @Published var isDropTargeted: Bool = false
     @Published var isRunning: Bool = false
+    @Published var launchedWidth: Int = 0
+    @Published var launchedHeight: Int = 0
     @Published var lastExitStatus: Int32? = nil
     @Published var statusText: String = "准备就绪"
     @Published var elapsedSeconds: Int = 0
@@ -237,6 +239,36 @@ final class GenshinLauncherState: ObservableObject {
 
     var effectiveWidth: Int { resolution.size?.0 ?? max(640, min(3840, customWidth)) }
     var effectiveHeight: Int { resolution.size?.1 ?? max(360, min(2160, customHeight)) }
+
+    /// Largest window content size that fits on the current screen (menu bar, Dock and title bar excluded).
+    static func maxFittingContentSize() -> (Int, Int) {
+        guard let screen = NSScreen.main else { return (1920, 1080) }
+        let visible = screen.visibleFrame
+        let chrome = NSWindow.frameRect(
+            forContentRect: NSRect(x: 0, y: 0, width: 200, height: 200),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable]
+        ).height - 200
+        let maxW = max(640, Int(visible.width.rounded(.down)))
+        let maxH = max(360, Int((visible.height - chrome).rounded(.down)))
+        return (maxW, maxH)
+    }
+
+    /// Scale a requested window size down to fit the screen, preserving aspect ratio.
+    /// A window larger than the screen is silently shrunk by macOS while the runtime keeps
+    /// rendering at the requested size, which makes touch coordinates land in the wrong place.
+    static func fitContentSize(_ width: Int, _ height: Int) -> (width: Int, height: Int, adjusted: Bool) {
+        let (maxW, maxH) = maxFittingContentSize()
+        guard width > maxW || height > maxH else { return (width, height, false) }
+        let scale = min(Double(maxW) / Double(max(width, 1)), Double(maxH) / Double(max(height, 1)))
+        var w = max(640, Int((Double(width) * scale).rounded(.down)))
+        var h = max(360, Int((Double(height) * scale).rounded(.down)))
+        w -= w % 2
+        h -= h % 2
+        return (w, h, true)
+    }
+
+    var displayWidth: Int { isRunning && launchedWidth > 0 ? launchedWidth : effectiveWidth }
+    var displayHeight: Int { isRunning && launchedHeight > 0 ? launchedHeight : effectiveHeight }
 
     var metalPixelSizeText: String {
         let s = retina2x ? Int(NSScreen.main?.backingScaleFactor ?? 2) : 1
@@ -473,9 +505,15 @@ final class GenshinLauncherState: ObservableObject {
             return
         }
 
+        let fitted = Self.fitContentSize(effectiveWidth, effectiveHeight)
+        let launchW = fitted.width
+        let launchH = fitted.height
+        let pixelScale = retina2x ? Int(NSScreen.main?.backingScaleFactor ?? 2) : 1
+        let pixelSizeText = "\(launchW * pixelScale) × \(launchH * pixelScale) px"
+
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: paths.runtimeBinary)
-        proc.arguments = [apkPath, "\(effectiveWidth)", "\(effectiveHeight)", String(format: "%.2f", uiDensity)]
+        proc.arguments = [apkPath, "\(launchW)", "\(launchH)", String(format: "%.2f", uiDensity)]
 
         var env = ProcessInfo.processInfo.environment
         for k in ["TL_AUDIO_MUTE", "TL_NO_ZEROCOPY", "TL_FULLSCREEN", "TL_VK_TRACE", "TL_VERBOSE", "MVK_CONFIG_LOG_LEVEL"] {
@@ -519,11 +557,16 @@ final class GenshinLauncherState: ObservableObject {
         logLines = [
             "=== 原神 B服 启动日志 (\(Self.timestampNow())) ===",
             "安装包: \(apkFileName) (\(apkSizeText))",
-            "图形: \(backend.shortName) | 窗口: \(effectiveWidth)×\(effectiveHeight) | Retina: \(retina2x ? "2x" : "1x") (\(metalPixelSizeText))",
+            "图形: \(backend.shortName) | 窗口: \(launchW)×\(launchH) | Retina: \(retina2x ? "2x" : "1x") (\(pixelSizeText))",
             "数据目录: \(dataDir)",
             "音频: \(audioEnabled ? "开启 (AudioToolbox 48kHz)" : "静音") | 视角灵敏度: \(String(format: "%.1fx", camSensitivity))",
             ""
         ]
+        if fitted.adjusted {
+            logLines.insert("注意: 当前屏幕可用区域无法容纳 \(effectiveWidth)×\(effectiveHeight)，已自动等比调整为 \(launchW)×\(launchH)（避免窗口被系统压缩造成鼠标点击错位）。", at: 2)
+        }
+        launchedWidth = launchW
+        launchedHeight = launchH
         lastExitStatus = nil
         elapsedSeconds = 0
 
@@ -816,7 +859,7 @@ struct MainLauncherView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(state.statusText)
                     .font(.system(size: 12, weight: .medium))
-                Text("\(state.backend.shortName) · \(state.effectiveWidth)×\(state.effectiveHeight)\(state.retina2x ? " (2x Retina)" : " (1x)") · \(state.audioEnabled ? "音频开启" : "已静音")")
+                Text("\(state.backend.shortName) · \(state.displayWidth)×\(state.displayHeight)\(state.retina2x ? " (2x Retina)" : " (1x)") · \(state.audioEnabled ? "音频开启" : "已静音")")
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
             }
@@ -1164,6 +1207,14 @@ struct SettingsTabView: View {
                                     .textFieldStyle(.roundedBorder).frame(width: 85)
                             }
                         }
+
+                        let (maxW, maxH) = GenshinLauncherState.maxFittingContentSize()
+                        let fitted = GenshinLauncherState.fitContentSize(state.effectiveWidth, state.effectiveHeight)
+                        Text(fitted.adjusted
+                             ? "当前屏幕可用窗口上限：\(maxW)×\(maxH)。启动时会自动等比缩小到 \(fitted.width)×\(fitted.height)，避免窗口被系统压缩导致点击错位。"
+                             : "当前屏幕可用窗口上限：\(maxW)×\(maxH)。")
+                            .font(.system(size: 11))
+                            .foregroundColor(fitted.adjusted ? .orange : .secondary)
 
                         Toggle("开启 Retina 2x 视网膜采样（当前渲染：\(state.metalPixelSizeText)）", isOn: $state.retina2x)
                         Toggle("启动后自动全屏（游戏中可随时按 ⌘F 切换）", isOn: $state.launchFullscreen)
