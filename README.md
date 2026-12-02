@@ -45,7 +45,7 @@
 
 ## 安装与使用
 
-1. 从 [Releases](../../releases) 下载 `GenshinBiliMac-1.0.2-arm64.dmg`。
+1. 从 [Releases](../../releases) 下载 `GenshinBiliMac-1.0.3-arm64.dmg`。
 2. 双击打开 DMG，将 `GenshinBiliMac.app`（显示名称：**原神 B服**）拖入 `Applications`（应用程序）。
 3. **首次打开解除隔离属性**（开源自签名应用未购买 Apple 开发者公证）：
    ```bash

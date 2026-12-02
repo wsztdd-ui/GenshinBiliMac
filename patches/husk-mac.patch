@@ -162,7 +162,7 @@ index 0000000..3ec70d3
 +    }
 +}
 diff --git a/src/translation-layer-next/husk-tl-bionic-ndk.c b/src/translation-layer-next/husk-tl-bionic-ndk.c
-index 8dbac18..55814c9 100644
+index 8dbac18..12dd872 100644
 --- a/src/translation-layer-next/husk-tl-bionic-ndk.c
 +++ b/src/translation-layer-next/husk-tl-bionic-ndk.c
 @@ -794,9 +794,12 @@ static void b_ANativeActivity_input(void *a, uint32_t flags) { (void)a; (void)fl
@@ -195,6 +195,17 @@ index 8dbac18..55814c9 100644
  }
  /* software drawing (ANativeWindow_lock): only texture windows have a buffer the app can write */
  typedef struct { int32_t width, height, stride, format; void *bits; uint32_t reserved[6]; } tl_nwbuffer;
+@@ -865,6 +869,10 @@ static int b_ANativeWindow_getFormat(tl_nwindow *w) { return w ? w->format : 0;
+ static int b_ANativeWindow_setBuffersGeometry(tl_nwindow *w, int width, int height, int format)
+ {
+     (void)format;
++    /* 2x Retina: keep the configured 2K surface. Unity's render-scale request (e.g. 1440x810) must not
++       shrink the native window while the CAMetalLayer/swapchain stays 2560x1440, or the game draws into
++       the top-left corner and the rest of the window is black. */
++    if (w == &g_app_window && getenv("TL_RETINA") && strcmp(getenv("TL_RETINA"), "0") != 0) return 0;
+     if (w && w != &g_window && width > 0 && height > 0 && (width != w->width || height != w->height)) { w->width = width; w->height = height; free(w->bits); w->bits = NULL; }
+     return 0;
+ }
 diff --git a/src/translation-layer-next/husk-tl-bionic-net.c b/src/translation-layer-next/husk-tl-bionic-net.c
 index cd469e2..241ece4 100644
 --- a/src/translation-layer-next/husk-tl-bionic-net.c
@@ -597,7 +608,7 @@ index 0b05003..df39023 100644
      tl_ld_init(main_lib);
      onload_fn onload = (onload_fn)tl_ld_sym(main_lib, "JNI_OnLoad");
 diff --git a/src/translation-layer-next/husk-tl-vulkan.m b/src/translation-layer-next/husk-tl-vulkan.m
-index 157e2ee..7e4e4bf 100644
+index 157e2ee..67e9cfd 100644
 --- a/src/translation-layer-next/husk-tl-vulkan.m
 +++ b/src/translation-layer-next/husk-tl-vulkan.m
 @@ -70,6 +70,8 @@ static void vk_load(void)
@@ -651,7 +662,7 @@ index 157e2ee..7e4e4bf 100644
      if (!g_real_gpdf) g_real_gpdf = (pfn_get_features)V.gipa(instance, "vkGetPhysicalDeviceFeatures");
      if (!g_real_gpdf2) g_real_gpdf2 = (pfn_get_features2)V.gipa(instance, "vkGetPhysicalDeviceFeatures2");
      if (!g_real_gpdf2khr) g_real_gpdf2khr = (pfn_get_features2)V.gipa(instance, "vkGetPhysicalDeviceFeatures2KHR");
-@@ -696,6 +726,183 @@ static void resolve_feature_hooks(void *instance)
+@@ -696,6 +726,248 @@ static void resolve_feature_hooks(void *instance)
      if (!g_real_mem_props2khr) g_real_mem_props2khr = (void (*)(void *, vk_mem_props2 *))V.gipa(instance, "vkGetPhysicalDeviceMemoryProperties2KHR");
  }
  
@@ -705,12 +716,77 @@ index 157e2ee..7e4e4bf 100644
 +    return r;
 +}
 +
++/* Minimal Vulkan layouts for the pipeline create info and vertex input state (same ABI as the guest). */
++typedef struct { uint32_t binding, stride, inputRate; } vk_vertex_binding;
++typedef struct { uint32_t location, binding, format, offset; } vk_vertex_attr;
++typedef struct {
++    uint32_t sType; const void *pNext; uint32_t flags;
++    uint32_t vertexBindingDescriptionCount; const vk_vertex_binding *pVertexBindingDescriptions;
++    uint32_t vertexAttributeDescriptionCount; const vk_vertex_attr *pVertexAttributeDescriptions;
++} vk_vertex_input_ci;
++typedef struct {
++    uint32_t sType; const void *pNext; uint32_t flags; uint32_t stageCount; const void *pStages;
++    const void *pVertexInputState; const void *pInputAssemblyState; const void *pTessellationState;
++    const void *pViewportState; const void *pRasterizationState; const void *pMultisampleState;
++    const void *pDepthStencilState; const void *pColorBlendState; const void *pDynamicState;
++    uint64_t layout; uint64_t renderPass; uint32_t subpass; uint64_t basePipelineHandle; int32_t basePipelineIndex;
++} vk_graphics_pipeline_ci;
++
++/* Metal (via MoltenVK) requires a vertex descriptor entry for every attribute the shader declares, even
++   when the pipeline does not use it. Unity often omits such attributes (in_TEXCOORD2/in_COLOR0...), which
++   makes vkCreateGraphicsPipelines fail. Add zero-offset dummy attributes for the missing locations. */
 +static int w_vkCreateGraphicsPipelines(void *dev, uint64_t cache, uint32_t count, const void *infos, const void *alloc, uint64_t *pipes)
 +{
 +    typedef int (*fn_t)(void *, uint64_t, uint32_t, const void *, const void *, uint64_t *);
 +    static fn_t real;
 +    if (!real && V.lib) real = (fn_t)dlsym(V.lib, "vkCreateGraphicsPipelines");
-+    int r = real ? real(dev, cache, count, infos, alloc, pipes) : -3;
++    if (!real) return -3;
++    if (!count || !infos) return real(dev, cache, count, infos, alloc, pipes);
++
++    const vk_graphics_pipeline_ci *src = (const vk_graphics_pipeline_ci *)infos;
++    vk_graphics_pipeline_ci *cis = calloc(count, sizeof(*cis));
++    vk_vertex_input_ci *vis = calloc(count, sizeof(*vis));
++    vk_vertex_attr **abuf = calloc(count, sizeof(*abuf));
++    if (!cis || !vis || !abuf) { free(cis); free(vis); free(abuf); return real(dev, cache, count, infos, alloc, pipes); }
++
++    uint32_t changed = 0, added_total = 0;
++    for (uint32_t i = 0; i < count; i++) {
++        cis[i] = src[i];
++        const vk_vertex_input_ci *vi = (const vk_vertex_input_ci *)src[i].pVertexInputState;
++        if (!vi || vi->vertexBindingDescriptionCount == 0 || !vi->pVertexBindingDescriptions) continue;
++        uint32_t n = vi->vertexAttributeDescriptionCount;
++        uint32_t stride = vi->pVertexBindingDescriptions[0].stride;
++        if (stride < 4) continue;
++        /* R32G32B32A32 / R32G32 / R32, whichever fits the binding stride. */
++        uint32_t fmt = stride >= 16 ? 109u : stride >= 8 ? 103u : 100u;
++        abuf[i] = calloc(n + 16, sizeof(vk_vertex_attr));
++        if (!abuf[i]) continue;
++        if (n && vi->pVertexAttributeDescriptions) memcpy(abuf[i], vi->pVertexAttributeDescriptions, n * sizeof(vk_vertex_attr));
++        uint32_t added = 0;
++        for (uint32_t loc = 0; loc < 16; loc++) {
++            bool has = false;
++            for (uint32_t j = 0; j < n; j++) if (vi->pVertexAttributeDescriptions[j].location == loc) { has = true; break; }
++            if (!has) {
++                vk_vertex_attr *a = &abuf[i][n + added++];
++                a->location = loc; a->binding = vi->pVertexBindingDescriptions[0].binding;
++                a->format = fmt; a->offset = 0;
++            }
++        }
++        if (!added) { free(abuf[i]); abuf[i] = NULL; continue; }
++        vis[i] = *vi;
++        vis[i].vertexAttributeDescriptionCount = n + added;
++        vis[i].pVertexAttributeDescriptions = abuf[i];
++        cis[i].pVertexInputState = &vis[i];
++        changed++; added_total += added;
++    }
++    if (changed) {
++        static atomic_int said;
++        if (atomic_fetch_add(&said, 1) < 8)
++            tl_log_line("vulkan: added dummy vertex attributes for %u pipeline(s), %u attrs", changed, added_total);
++    }
++    int r = real(dev, cache, count, cis, alloc, pipes);
++    for (uint32_t i = 0; i < count; i++) free(abuf[i]);
++    free(abuf); free(vis); free(cis);
 +    if (r != VK_SUCCESS) {
 +        static atomic_int said;
 +        if (atomic_fetch_add(&said, 1) < 20) tl_log_line("vulkan: vkCreateGraphicsPipelines(count=%u) -> %d", count, r);
@@ -835,7 +911,7 @@ index 157e2ee..7e4e4bf 100644
  static void *w_vkGetInstanceProcAddr(void *instance, const char *name);
  static void *w_vkGetDeviceProcAddr(void *device, const char *name);
  
-@@ -708,6 +915,9 @@ static void resolve_feature_hooks(void *instance)
+@@ -708,6 +980,9 @@ static void resolve_feature_hooks(void *instance)
      { "vkQueuePresentKHR", w_vkQueuePresentKHR },
      { "vkCreateSwapchainKHR", w_vkCreateSwapchainKHR },
      { "vkAcquireNextImageKHR", w_vkAcquireNextImageKHR },
@@ -845,7 +921,7 @@ index 157e2ee..7e4e4bf 100644
      { "vkGetPhysicalDeviceFeatures", w_vkGetPhysicalDeviceFeatures },
      { "vkGetPhysicalDeviceFeatures2", w_vkGetPhysicalDeviceFeatures2 },
      { "vkGetPhysicalDeviceFeatures2KHR", w_vkGetPhysicalDeviceFeatures2KHR },
-@@ -719,6 +929,18 @@ static void resolve_feature_hooks(void *instance)
+@@ -719,6 +994,18 @@ static void resolve_feature_hooks(void *instance)
      { "vkCmdBindVertexBuffers", w_vkCmdBindVertexBuffers },
      { "vkCmdBindVertexBuffers2", w_vkCmdBindVertexBuffers2 },
      { "vkCmdBindVertexBuffers2EXT", w_vkCmdBindVertexBuffers2EXT },
@@ -866,10 +942,10 @@ index 157e2ee..7e4e4bf 100644
  static void *overridden(const char *name)
 diff --git a/tools/javaapp-window.m b/tools/javaapp-window.m
 new file mode 100644
-index 0000000..6d2bf12
+index 0000000..1c94458
 --- /dev/null
 +++ b/tools/javaapp-window.m
-@@ -0,0 +1,927 @@
+@@ -0,0 +1,947 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * Interactive macOS arm64 Cocoa window for Husk's Java runtime (javaapp).
@@ -1470,10 +1546,24 @@ index 0000000..6d2bf12
 +    if (launched || !self.window || self.bounds.size.width < 1) return;
 +    launched = YES;
 +    CGFloat backing = (getenv("TL_RETINA") && strcmp(getenv("TL_RETINA"), "0")) ? self.window.backingScaleFactor : 1.0;
++    /* A 2x drawable must not exceed the physical screen: the game caps its backbuffer to the screen
++       size (e.g. 1920x1080 on a 1080p Mac), so a larger drawable leaves the rest of the layer black. */
++    if (backing > 1.0 && self.bounds.size.width > 0 && self.bounds.size.height > 0) {
++        NSScreen *scr = self.window.screen ?: [NSScreen mainScreen];
++        if (scr) {
++            CGFloat maxB = MIN(scr.frame.size.width / self.bounds.size.width,
++                               scr.frame.size.height / self.bounds.size.height);
++            if (maxB > 0 && backing > maxB) backing = maxB;
++        }
++    }
 +    surfScale = (float)backing;
 +    int w = (int)(self.bounds.size.width * backing);
 +    int h = (int)(self.bounds.size.height * backing);
 +    g_surf_w = w; g_surf_h = h;
++    tl_log_line("window: launchIfReady window %.0fx%.0f content %.0fx%.0f view %.0fx%.0f backing %.1f -> surf %dx%d",
++                (double)self.window.frame.size.width, (double)self.window.frame.size.height,
++                (double)self.window.contentView.bounds.size.width, (double)self.window.contentView.bounds.size.height,
++                (double)self.bounds.size.width, (double)self.bounds.size.height, (double)backing, w, h);
 +
 +    CAMetalLayer *uiLayer = (CAMetalLayer *)self.layer;
 +    uiLayer.contentsScale = backing;
@@ -1486,6 +1576,12 @@ index 0000000..6d2bf12
 +        gameLayer.contentsScale = backing;
 +        gameLayer.drawableSize = CGSizeMake(w, h);
 +    }
++    tl_log_line("window: layers ui bounds %.0fx%.0f scale %.1f drawable %.0fx%.0f | game bounds %.0fx%.0f scale %.1f drawable %.0fx%.0f",
++                (double)uiLayer.bounds.size.width, (double)uiLayer.bounds.size.height, (double)uiLayer.contentsScale,
++                (double)uiLayer.drawableSize.width, (double)uiLayer.drawableSize.height,
++                gameLayer ? (double)gameLayer.bounds.size.width : 0.0, gameLayer ? (double)gameLayer.bounds.size.height : 0.0,
++                gameLayer ? (double)gameLayer.contentsScale : 0.0,
++                gameLayer ? (double)gameLayer.drawableSize.width : 0.0, gameLayer ? (double)gameLayer.drawableSize.height : 0.0);
 +
 +    if (self.webContainer) {
 +        tl_web_attach((__bridge void *)self, (__bridge void *)self.webContainer, surfScale, true);
