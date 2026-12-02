@@ -608,7 +608,7 @@ index 0b05003..df39023 100644
      tl_ld_init(main_lib);
      onload_fn onload = (onload_fn)tl_ld_sym(main_lib, "JNI_OnLoad");
 diff --git a/src/translation-layer-next/husk-tl-vulkan.m b/src/translation-layer-next/husk-tl-vulkan.m
-index 157e2ee..67e9cfd 100644
+index 157e2ee..d030021 100644
 --- a/src/translation-layer-next/husk-tl-vulkan.m
 +++ b/src/translation-layer-next/husk-tl-vulkan.m
 @@ -70,6 +70,8 @@ static void vk_load(void)
@@ -662,7 +662,7 @@ index 157e2ee..67e9cfd 100644
      if (!g_real_gpdf) g_real_gpdf = (pfn_get_features)V.gipa(instance, "vkGetPhysicalDeviceFeatures");
      if (!g_real_gpdf2) g_real_gpdf2 = (pfn_get_features2)V.gipa(instance, "vkGetPhysicalDeviceFeatures2");
      if (!g_real_gpdf2khr) g_real_gpdf2khr = (pfn_get_features2)V.gipa(instance, "vkGetPhysicalDeviceFeatures2KHR");
-@@ -696,6 +726,248 @@ static void resolve_feature_hooks(void *instance)
+@@ -696,6 +726,259 @@ static void resolve_feature_hooks(void *instance)
      if (!g_real_mem_props2khr) g_real_mem_props2khr = (void (*)(void *, vk_mem_props2 *))V.gipa(instance, "vkGetPhysicalDeviceMemoryProperties2KHR");
  }
  
@@ -755,8 +755,12 @@ index 157e2ee..67e9cfd 100644
 +        const vk_vertex_input_ci *vi = (const vk_vertex_input_ci *)src[i].pVertexInputState;
 +        if (!vi || vi->vertexBindingDescriptionCount == 0 || !vi->pVertexBindingDescriptions) continue;
 +        uint32_t n = vi->vertexAttributeDescriptionCount;
-+        uint32_t stride = vi->pVertexBindingDescriptions[0].stride;
-+        if (stride < 4) continue;
++        int best_b = -1;
++        for (uint32_t b = 0; b < vi->vertexBindingDescriptionCount; b++) {
++            if (vi->pVertexBindingDescriptions[b].stride >= 4) { best_b = (int)b; break; }
++        }
++        if (best_b < 0) continue;
++        uint32_t stride = vi->pVertexBindingDescriptions[best_b].stride;
 +        /* R32G32B32A32 / R32G32 / R32, whichever fits the binding stride. */
 +        uint32_t fmt = stride >= 16 ? 109u : stride >= 8 ? 103u : 100u;
 +        abuf[i] = calloc(n + 16, sizeof(vk_vertex_attr));
@@ -768,7 +772,7 @@ index 157e2ee..67e9cfd 100644
 +            for (uint32_t j = 0; j < n; j++) if (vi->pVertexAttributeDescriptions[j].location == loc) { has = true; break; }
 +            if (!has) {
 +                vk_vertex_attr *a = &abuf[i][n + added++];
-+                a->location = loc; a->binding = vi->pVertexBindingDescriptions[0].binding;
++                a->location = loc; a->binding = vi->pVertexBindingDescriptions[best_b].binding;
 +                a->format = fmt; a->offset = 0;
 +            }
 +        }
@@ -785,12 +789,19 @@ index 157e2ee..67e9cfd 100644
 +            tl_log_line("vulkan: added dummy vertex attributes for %u pipeline(s), %u attrs", changed, added_total);
 +    }
 +    int r = real(dev, cache, count, cis, alloc, pipes);
-+    for (uint32_t i = 0; i < count; i++) free(abuf[i]);
-+    free(abuf); free(vis); free(cis);
 +    if (r != VK_SUCCESS) {
 +        static atomic_int said;
-+        if (atomic_fetch_add(&said, 1) < 20) tl_log_line("vulkan: vkCreateGraphicsPipelines(count=%u) -> %d", count, r);
++        if (atomic_fetch_add(&said, 1) < 20) {
++            const vk_vertex_input_ci *vi0 = (const vk_vertex_input_ci *)src[0].pVertexInputState;
++            uint32_t bc = vi0 ? vi0->vertexBindingDescriptionCount : 0;
++            uint32_t ac = vi0 ? vi0->vertexAttributeDescriptionCount : 0;
++            uint32_t st0 = (vi0 && bc > 0 && vi0->pVertexBindingDescriptions) ? vi0->pVertexBindingDescriptions[0].stride : 0;
++            tl_log_line("vulkan: vkCreateGraphicsPipelines(count=%u) -> %d (vi=%p binds=%u attrs=%u stride0=%u)",
++                        count, r, (const void *)vi0, bc, ac, st0);
++        }
 +    }
++    for (uint32_t i = 0; i < count; i++) free(abuf[i]);
++    free(abuf); free(vis); free(cis);
 +    return r;
 +}
 +
@@ -911,7 +922,7 @@ index 157e2ee..67e9cfd 100644
  static void *w_vkGetInstanceProcAddr(void *instance, const char *name);
  static void *w_vkGetDeviceProcAddr(void *device, const char *name);
  
-@@ -708,6 +980,9 @@ static void resolve_feature_hooks(void *instance)
+@@ -708,6 +991,9 @@ static void resolve_feature_hooks(void *instance)
      { "vkQueuePresentKHR", w_vkQueuePresentKHR },
      { "vkCreateSwapchainKHR", w_vkCreateSwapchainKHR },
      { "vkAcquireNextImageKHR", w_vkAcquireNextImageKHR },
@@ -921,7 +932,7 @@ index 157e2ee..67e9cfd 100644
      { "vkGetPhysicalDeviceFeatures", w_vkGetPhysicalDeviceFeatures },
      { "vkGetPhysicalDeviceFeatures2", w_vkGetPhysicalDeviceFeatures2 },
      { "vkGetPhysicalDeviceFeatures2KHR", w_vkGetPhysicalDeviceFeatures2KHR },
-@@ -719,6 +994,18 @@ static void resolve_feature_hooks(void *instance)
+@@ -719,6 +1005,18 @@ static void resolve_feature_hooks(void *instance)
      { "vkCmdBindVertexBuffers", w_vkCmdBindVertexBuffers },
      { "vkCmdBindVertexBuffers2", w_vkCmdBindVertexBuffers2 },
      { "vkCmdBindVertexBuffers2EXT", w_vkCmdBindVertexBuffers2EXT },
@@ -942,10 +953,10 @@ index 157e2ee..67e9cfd 100644
  static void *overridden(const char *name)
 diff --git a/tools/javaapp-window.m b/tools/javaapp-window.m
 new file mode 100644
-index 0000000..1c94458
+index 0000000..8acb5f7
 --- /dev/null
 +++ b/tools/javaapp-window.m
-@@ -0,0 +1,947 @@
+@@ -0,0 +1,989 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * Interactive macOS arm64 Cocoa window for Husk's Java runtime (javaapp).
@@ -1491,6 +1502,7 @@ index 0000000..1c94458
 +    l.pixelFormat = MTLPixelFormatBGRA8Unorm;
 +    l.framebufferOnly = YES;
 +    l.opaque = YES;
++    l.contentsGravity = kCAGravityResize;
 +    if (@available(macOS 10.13, *)) l.displaySyncEnabled = YES;
 +    return l;
 +}
@@ -1526,6 +1538,7 @@ index 0000000..1c94458
 +    l.framebufferOnly = NO;
 +    l.opaque = getenv("TL_NO_ZEROCOPY") ? YES : NO;
 +    l.backgroundColor = CGColorGetConstantColor(kCGColorClear);
++    l.contentsGravity = kCAGravityResize;
 +    return l;
 +}
 +- (BOOL)wantsUpdateLayer { return YES; }
@@ -1540,7 +1553,20 @@ index 0000000..1c94458
 +        [self launchIfReady];
 +    }
 +}
-+- (void)layout { [super layout]; [self launchIfReady]; }
++- (void)syncDisplayScaleForCurrentBounds
++{
++    if (!launched || self.bounds.size.width < 1 || g_surf_w < 1) return;
++    float newScale = (float)((double)g_surf_w / (double)self.bounds.size.width);
++    if (newScale > 0.1f && fabsf(newScale - surfScale) > 0.001f) {
++        surfScale = newScale;
++        if (self.webContainer) {
++            tl_web_attach((__bridge void *)self, (__bridge void *)self.webContainer, surfScale, false);
++        }
++        tl_log_line("window: display bounds updated %.0fx%.0f (surf %dx%d, scale %.3f)",
++                    (double)self.bounds.size.width, (double)self.bounds.size.height, g_surf_w, g_surf_h, surfScale);
++    }
++}
++- (void)layout { [super layout]; [self launchIfReady]; [self syncDisplayScaleForCurrentBounds]; }
 +- (void)launchIfReady
 +{
 +    if (launched || !self.window || self.bounds.size.width < 1) return;
@@ -1775,6 +1801,7 @@ index 0000000..1c94458
 +
 +@interface AppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate>
 +@property (nonatomic, weak) HuskScreenView *screen;
++@property (nonatomic, assign) NSSize lockedWindowFrameSize;
 +@end
 +@implementation AppDelegate
 +- (void)applicationDidFinishLaunching:(NSNotification *)n
@@ -1801,6 +1828,7 @@ index 0000000..1c94458
 +    w.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
 +    w.contentAspectRatio = NSMakeSize(g_win_w, g_win_h);
 +    w.delegate = self;
++    self.lockedWindowFrameSize = w.frame.size;
 +    g_main_win = w;
 +
 +    NSView *root = [[NSView alloc] initWithFrame:r];
@@ -1836,6 +1864,31 @@ index 0000000..1c94458
 +            [w toggleFullScreen:nil];
 +        });
 +    }
++}
++- (NSSize)windowWillResize:(NSWindow *)sender toSize:(NSSize)frameSize
++{
++    /* Lock manual window resize outside fullscreen so fixed-size Vulkan/ANGLE surfaces
++       and Android WebView overlays never drift; keep NSWindowStyleMaskResizable so Cmd+F
++       native fullscreen continues to work normally. */
++    if ((sender.styleMask & NSWindowStyleMaskFullScreen) == 0 && self.lockedWindowFrameSize.width > 0) {
++        return self.lockedWindowFrameSize;
++    }
++    return frameSize;
++}
++- (void)windowDidResize:(NSNotification *)n
++{
++    (void)n;
++    [self.screen syncDisplayScaleForCurrentBounds];
++}
++- (void)windowDidEnterFullScreen:(NSNotification *)n
++{
++    (void)n;
++    [self.screen syncDisplayScaleForCurrentBounds];
++}
++- (void)windowDidExitFullScreen:(NSNotification *)n
++{
++    (void)n;
++    [self.screen syncDisplayScaleForCurrentBounds];
 +}
 +- (void)windowDidResignKey:(NSNotification *)n
 +{

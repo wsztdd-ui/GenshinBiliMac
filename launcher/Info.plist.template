@@ -34,6 +34,8 @@
     <true/>
     <key>GCControllerUserInteractionMode</key>
     <string>All</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>《原神》在启用多人联机语音聊天功能时可能需要访问麦克风。</string>
     <key>NSHumanReadableCopyright</key>
     <string>GPL-2.0-or-later. Powered by Husk, MoltenVK, ANGLE, and AOSP ART.</string>
 </dict>

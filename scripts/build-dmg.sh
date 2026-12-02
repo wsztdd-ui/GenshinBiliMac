@@ -7,8 +7,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 WORKSPACE_ROOT="$(cd "$REPO_ROOT/.." && pwd)"
 
-VERSION="${VERSION:-1.0.4}"
-BUILD_NUM="${BUILD_NUM:-1}"
+VERSION="${VERSION:-1.0.5}"
+BUILD_NUM="${BUILD_NUM:-6}"
 APP_NAME="GenshinBiliMac"
 
 # Locate source components
@@ -124,6 +124,9 @@ install_name_tool -id "@rpath/libGLESv2.dylib" "$APP_BUNDLE/Contents/Frameworks/
 
 # Bundled Android ART Runtime, Husk Framework DEX, Fonts & CA Certs
 cp -R "$JAVA_RUNTIME_DIR" "$APP_BUNDLE/Contents/Resources/java-runtime"
+# Remove unused duplicate framework dex files from java-runtime (runtime uses Resources/husk-framework.dex)
+rm -f "$APP_BUNDLE/Contents/Resources/java-runtime/husk-framework.dex" \
+      "$APP_BUNDLE/Contents/Resources/java-runtime/husk-framework-core.dex"
 cp -R "$ANDROID_SYSTEM_DIR" "$APP_BUNDLE/Contents/Resources/android-system"
 cp "$FRAMEWORK_DEX" "$APP_BUNDLE/Contents/Resources/husk-framework.dex"
 

@@ -2,6 +2,7 @@
 // GenshinBiliMac — 原神 B服 Apple Silicon 原生启动器（基于 Husk 兼容层）
 
 import AppKit
+import Darwin
 import Metal
 import SwiftUI
 import UniformTypeIdentifiers
@@ -78,8 +79,8 @@ enum GenshinTab: String, CaseIterable, Identifiable {
 enum ApkValidation: Equatable {
     case none
     case checking
-    case validBilibili(version: String?)
-    case validGenericGenshin(version: String?)
+    case validBilibili(version: String?, versionCode: Int?)
+    case validOtherGenshin(packageName: String?, version: String?)
     case invalid(reason: String)
 
     var badgeText: String {
@@ -88,10 +89,19 @@ enum ApkValidation: Equatable {
             return "未选择安装包"
         case .checking:
             return "正在校验安装包..."
-        case .validBilibili(let v):
-            return v != nil ? "已校验 · 原神 B服 v\(v!) (ARM64)" : "已校验 · 原神 B服 (ARM64)"
-        case .validGenericGenshin(let v):
-            return v != nil ? "原神 ARM64 v\(v!)（非典型 B服文件名）" : "原神 ARM64 安装包"
+        case .validBilibili(let v, let code):
+            if let v, let code {
+                return "已校验 · 原神 B服 v\(v) (\(code)) · ARM64"
+            } else if let v {
+                return "已校验 · 原神 B服 v\(v) (ARM64)"
+            }
+            return "已校验 · 原神 B服 (ARM64)"
+        case .validOtherGenshin(let pkg, let v):
+            let verPart = v.map { " v\($0)" } ?? ""
+            if let pkg, !pkg.isEmpty {
+                return "非 B服包名 (\(pkg))\(verPart)"
+            }
+            return "原神 ARM64\(verPart)（非典型 B服包）"
         case .invalid(let r):
             return r
         }
@@ -99,19 +109,198 @@ enum ApkValidation: Equatable {
 
     var badgeColor: Color {
         switch self {
-        case .none:                return .orange
-        case .checking:            return .blue
-        case .validBilibili:       return .green
-        case .validGenericGenshin: return .teal
-        case .invalid:             return .red
+        case .none:              return .orange
+        case .checking:          return .blue
+        case .validBilibili:     return .green
+        case .validOtherGenshin: return .orange
+        case .invalid:           return .red
         }
     }
 
     var canLaunch: Bool {
         switch self {
-        case .validBilibili, .validGenericGenshin: return true
+        case .validBilibili, .validOtherGenshin: return true
         default: return false
         }
+    }
+}
+
+enum APKScanOutcome {
+    case found(String)
+    case notFound
+    case permissionDenied(String)
+}
+
+struct AndroidManifestInfo {
+    let packageName: String?
+    let versionName: String?
+    let versionCode: Int?
+}
+
+/// Lightweight parser for Android binary XML (AXML) AndroidManifest.xml.
+/// Extracts package name, versionName, and versionCode directly from <manifest>.
+enum AndroidManifestParser {
+    private static let typeStringPool: UInt16 = 0x0001
+    private static let typeXml: UInt16 = 0x0003
+    private static let typeXmlResourceMap: UInt16 = 0x0180
+    private static let typeXmlStartElement: UInt16 = 0x0102
+    private static let attrResIdVersionCode: UInt32 = 0x0101021b
+    private static let attrResIdVersionName: UInt32 = 0x0101021c
+    private static let dataTypeString: UInt8 = 0x03
+    private static let dataTypeIntDec: UInt8 = 0x10
+    private static let dataTypeIntHex: UInt8 = 0x11
+
+    static func parse(_ data: Data) -> AndroidManifestInfo? {
+        guard data.count >= 8 else { return nil }
+        guard readUInt16(data, at: 0) == typeXml else { return nil }
+
+        var strings: [String] = []
+        var resIds: [UInt32] = []
+        var pos = Int(readUInt16(data, at: 2))
+        if pos < 8 { pos = 8 }
+
+        while pos + 8 <= data.count {
+            let chunkType = readUInt16(data, at: pos)
+            let headerSize = Int(readUInt16(data, at: pos + 2))
+            let chunkSize = Int(readUInt32(data, at: pos + 4))
+            guard headerSize >= 8, chunkSize >= headerSize, pos + chunkSize <= data.count else { break }
+
+            switch chunkType {
+            case typeStringPool:
+                strings = parseStringPool(data, chunkStart: pos, chunkSize: chunkSize)
+            case typeXmlResourceMap:
+                let count = (chunkSize - headerSize) / 4
+                var ids: [UInt32] = []
+                ids.reserveCapacity(count)
+                for i in 0..<count {
+                    ids.append(readUInt32(data, at: pos + headerSize + i * 4))
+                }
+                resIds = ids
+            case typeXmlStartElement:
+                // ResXMLTree_node header (16 bytes) + ResXMLTree_attrExt (20 bytes)
+                if pos + headerSize + 20 <= pos + chunkSize {
+                    let ext = pos + headerSize
+                    let nameIdx = Int(readInt32(data, at: ext + 4))
+                    let attrStart = Int(readUInt16(data, at: ext + 8))
+                    let attrSize = Int(readUInt16(data, at: ext + 10))
+                    let attrCount = Int(readUInt16(data, at: ext + 12))
+                    let elemName = (nameIdx >= 0 && nameIdx < strings.count) ? strings[nameIdx] : ""
+                    if elemName == "manifest", attrSize >= 20 {
+                        var pkg: String?
+                        var verName: String?
+                        var verCode: Int?
+                        let attrsBase = ext + attrStart
+                        for i in 0..<attrCount {
+                            let aOff = attrsBase + i * attrSize
+                            guard aOff + 20 <= pos + chunkSize else { break }
+                            let aNameIdx = Int(readInt32(data, at: aOff + 4))
+                            let aRawIdx = Int(readInt32(data, at: aOff + 8))
+                            let aType = data[aOff + 15]
+                            let aData = readUInt32(data, at: aOff + 16)
+                            let aName = (aNameIdx >= 0 && aNameIdx < strings.count) ? strings[aNameIdx] : ""
+                            let aResId: UInt32 = (aNameIdx >= 0 && aNameIdx < resIds.count) ? resIds[aNameIdx] : 0
+
+                            func resolvedString() -> String? {
+                                if aType == dataTypeString {
+                                    let idx = Int(aData)
+                                    if idx >= 0 && idx < strings.count { return strings[idx] }
+                                }
+                                if aRawIdx >= 0 && aRawIdx < strings.count { return strings[aRawIdx] }
+                                return nil
+                            }
+
+                            if aName == "package" {
+                                pkg = resolvedString()
+                            } else if aName == "versionName" || aResId == attrResIdVersionName {
+                                verName = resolvedString()
+                            } else if aName == "versionCode" || aResId == attrResIdVersionCode {
+                                if aType == dataTypeIntDec || aType == dataTypeIntHex {
+                                    verCode = Int(Int32(bitPattern: aData))
+                                } else if let s = resolvedString(), let n = Int(s) {
+                                    verCode = n
+                                }
+                            }
+                        }
+                        return AndroidManifestInfo(packageName: pkg, versionName: verName, versionCode: verCode)
+                    }
+                }
+            default:
+                break
+            }
+            pos += chunkSize
+        }
+        return nil
+    }
+
+    private static func parseStringPool(_ data: Data, chunkStart: Int, chunkSize: Int) -> [String] {
+        guard chunkSize >= 28 else { return [] }
+        let stringCount = Int(readUInt32(data, at: chunkStart + 8))
+        let flags = readUInt32(data, at: chunkStart + 16)
+        let stringsStart = Int(readUInt32(data, at: chunkStart + 20))
+        let isUTF8 = (flags & (1 << 8)) != 0
+        let offsetsStart = chunkStart + 28
+        let chunkEnd = chunkStart + chunkSize
+        guard stringCount >= 0, stringCount < 200_000, offsetsStart + stringCount * 4 <= chunkEnd else { return [] }
+
+        var result: [String] = []
+        result.reserveCapacity(stringCount)
+        for i in 0..<stringCount {
+            let relOff = Int(readUInt32(data, at: offsetsStart + i * 4))
+            var p = chunkStart + stringsStart + relOff
+            guard p >= chunkStart && p < chunkEnd else {
+                result.append("")
+                continue
+            }
+            if isUTF8 {
+                // Skip UTF-16 char length (1 or 2 bytes)
+                let b0 = data[p]; p += 1
+                if (b0 & 0x80) != 0 { p += 1 }
+                guard p < chunkEnd else { result.append(""); continue }
+                // Read UTF-8 byte length (1 or 2 bytes)
+                let b1 = data[p]; p += 1
+                let byteLen: Int
+                if (b1 & 0x80) != 0 {
+                    guard p < chunkEnd else { result.append(""); continue }
+                    byteLen = (Int(b1 & 0x7F) << 8) | Int(data[p]); p += 1
+                } else {
+                    byteLen = Int(b1)
+                }
+                guard p + byteLen <= chunkEnd else { result.append(""); continue }
+                let str = String(data: data[p..<(p + byteLen)], encoding: .utf8) ?? ""
+                result.append(str)
+            } else {
+                guard p + 2 <= chunkEnd else { result.append(""); continue }
+                let u0 = Int(readUInt16(data, at: p)); p += 2
+                let charLen: Int
+                if (u0 & 0x8000) != 0 {
+                    guard p + 2 <= chunkEnd else { result.append(""); continue }
+                    let u1 = Int(readUInt16(data, at: p)); p += 2
+                    charLen = ((u0 & 0x7FFF) << 16) | u1
+                } else {
+                    charLen = u0
+                }
+                let byteLen = charLen * 2
+                guard p + byteLen <= chunkEnd else { result.append(""); continue }
+                let str = String(data: data[p..<(p + byteLen)], encoding: .utf16LittleEndian) ?? ""
+                result.append(str)
+            }
+        }
+        return result
+    }
+
+    private static func readUInt16(_ data: Data, at offset: Int) -> UInt16 {
+        UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+    }
+
+    private static func readUInt32(_ data: Data, at offset: Int) -> UInt32 {
+        UInt32(data[offset])
+            | (UInt32(data[offset + 1]) << 8)
+            | (UInt32(data[offset + 2]) << 16)
+            | (UInt32(data[offset + 3]) << 24)
+    }
+
+    private static func readInt32(_ data: Data, at offset: Int) -> Int32 {
+        Int32(bitPattern: readUInt32(data, at: offset))
     }
 }
 
@@ -154,6 +343,10 @@ final class GenshinLauncherState: ObservableObject {
     @Published var mvkVerbose: Bool { didSet { save() } }
     @Published var vkTrace: Bool { didSet { save() } }
 
+    // Persisted fitted window sizes (key: "reqWxreqH", value: "fittedWxfittedH")
+    // Prevents Dock auto-hide / multi-display visibleFrame jitter from triggering shader recompilation.
+    @Published var lockedFittedSizes: [String: String] { didSet { save() } }
+
     // UI & process state
     @Published var selectedTab: GenshinTab = .home
     @Published var apkValidation: ApkValidation = .none
@@ -166,8 +359,15 @@ final class GenshinLauncherState: ObservableObject {
     @Published var statusText: String = "准备就绪"
     @Published var elapsedSeconds: Int = 0
     @Published var logLines: [String] = []
+    @Published var currentLogFilePath: String? = nil
     @Published var dataDirSizeText: String = "计算中..."
+    @Published var editingDataDir: String = ""
+    @Published var dataDirValidationError: String? = nil
     @Published var alertMessage: String? = nil
+    @Published var pendingAngleConfirmation: Bool = false
+    @Published var pendingAngleApplyPreset: Bool = false
+    @Published var showDownloadsPermissionAlert: Bool = false
+    @Published var downloadsPermissionMessage: String = ""
 
     let gpuName: String
     let memoryGB: Int
@@ -175,10 +375,14 @@ final class GenshinLauncherState: ObservableObject {
     private var process: Process?
     private var outputPipe: Pipe?
     private var timer: Timer?
+    private var logFileHandle: FileHandle?
+    private let logFileQueue = DispatchQueue(label: "io.github.genshinbili.mac.logfile", qos: .utility)
     private let defaults = UserDefaults.standard
     private let maxLogLines = 1500
+    private let maxRetainedLogFiles = 20
     private var isLoading = true
     private var scanToken = 0
+    private var dataSizeToken = 0
 
     init() {
         self.gpuName = MTLCreateSystemDefaultDevice()?.name ?? "Apple Silicon GPU"
@@ -206,9 +410,15 @@ final class GenshinLauncherState: ObservableObject {
         let sens = defaults.double(forKey: "gb_camSens")
         self.camSensitivity = (sens >= 0.4 && sens <= 3.5) ? sens : 1.4
         let savedData = defaults.string(forKey: "gb_dataDir") ?? ""
-        self.dataDir = savedData.isEmpty ? Self.defaultDataDir : savedData
+        let initialDataDir = (!savedData.isEmpty && Self.validateDataDir(savedData) == nil)
+            ? savedData
+            : Self.defaultDataDir
+        self.dataDir = initialDataDir
+        self.editingDataDir = initialDataDir
+        self.dataDirValidationError = Self.validateDataDir(initialDataDir)
         self.mvkVerbose = defaults.bool(forKey: "gb_mvkVerbose")
         self.vkTrace = defaults.bool(forKey: "gb_vkTrace")
+        self.lockedFittedSizes = defaults.dictionary(forKey: "gb_lockedFittedSizes") as? [String: String] ?? [:]
 
         self.isLoading = false
 
@@ -216,8 +426,9 @@ final class GenshinLauncherState: ObservableObject {
         // Enumerating Downloads on the main thread can block launch for a long time (huge or
         // cloud/FUSE-backed folders, or a pending TCC prompt), so scan on a background queue.
         if apkPath.isEmpty || !FileManager.default.fileExists(atPath: apkPath) {
+            let bookmark = defaults.data(forKey: "gb_scanFolderBookmark")
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                guard let found = Self.scanDownloadsForGenshinAPK() else { return }
+                guard case .found(let found) = Self.scanDownloadsForGenshinAPK(extraBookmark: bookmark) else { return }
                 DispatchQueue.main.async {
                     guard let self else { return }
                     if self.apkPath.isEmpty || !FileManager.default.fileExists(atPath: self.apkPath) {
@@ -245,6 +456,86 @@ final class GenshinLauncherState: ObservableObject {
         defaults.set(dataDir, forKey: "gb_dataDir")
         defaults.set(mvkVerbose, forKey: "gb_mvkVerbose")
         defaults.set(vkTrace, forKey: "gb_vkTrace")
+        defaults.set(lockedFittedSizes, forKey: "gb_lockedFittedSizes")
+    }
+
+    // MARK: - Data Directory Safety Validation
+
+    /// Validates that a data directory path is safe (not root, system directory, home directory,
+    /// or top-level personal folder) so directory enumeration and cache cleanup cannot harm user files.
+    static func validateDataDir(_ rawPath: String) -> String? {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "数据目录路径不能为空。" }
+        guard trimmed.hasPrefix("/") else { return "数据目录必须是绝对路径（以 / 开头）。" }
+
+        let url = URL(fileURLWithPath: trimmed).standardizedFileURL
+        let normalized = url.path
+        let resolved = FileManager.default.fileExists(atPath: normalized)
+            ? url.resolvingSymlinksInPath().path
+            : normalized
+
+        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+        let resolvedHome = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().path
+        let appBundlePath = Bundle.main.bundleURL.standardizedFileURL.path
+
+        let forbiddenExact: Set<String> = [
+            "/", "/System", "/Applications", "/Library", "/Users", "/Volumes",
+            "/private", "/private/tmp", "/private/var", "/tmp", "/var",
+            "/etc", "/private/etc", "/usr", "/opt", "/bin", "/sbin", "/dev",
+            home, resolvedHome,
+            "\(home)/Desktop", "\(home)/Documents", "\(home)/Downloads",
+            "\(home)/Library", "\(home)/Library/Application Support",
+            "\(home)/Pictures", "\(home)/Movies", "\(home)/Music",
+            "\(home)/Public", "\(home)/Applications",
+            "\(resolvedHome)/Desktop", "\(resolvedHome)/Documents", "\(resolvedHome)/Downloads",
+            "\(resolvedHome)/Library", "\(resolvedHome)/Library/Application Support",
+            "\(resolvedHome)/Pictures", "\(resolvedHome)/Movies", "\(resolvedHome)/Music",
+            "\(resolvedHome)/Public", "\(resolvedHome)/Applications"
+        ]
+
+        let forbiddenPrefixes = [
+            "/System/", "/etc/", "/private/etc/", "/usr/", "/bin/", "/sbin/", "/dev/",
+            appBundlePath
+        ]
+
+        for candidate in [normalized, resolved] {
+            if forbiddenExact.contains(candidate) {
+                return "出于安全保护，不能直接将根目录、系统目录或用户主/常用目录设为数据目录（建议在其中新建专用子目录，例如 .../GenshinData）。"
+            }
+            for prefix in forbiddenPrefixes {
+                if candidate == prefix || candidate.hasPrefix(prefix.hasSuffix("/") ? prefix : prefix + "/") {
+                    return "不能将系统目录或应用自身包内路径设为数据目录。"
+                }
+            }
+        }
+        return nil
+    }
+
+    @discardableResult
+    func updateDataDir(_ rawPath: String) -> String? {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let err = Self.validateDataDir(trimmed) {
+            dataDirValidationError = err
+            return err
+        }
+        let normalized = URL(fileURLWithPath: trimmed).standardizedFileURL.path
+        if dataDir != normalized {
+            dataDir = normalized
+        }
+        editingDataDir = normalized
+        dataDirValidationError = nil
+        return nil
+    }
+
+    // MARK: - Window Resolution & Persistent Clamp
+
+    struct ResolvedLaunchSize {
+        let width: Int
+        let height: Int
+        let adjusted: Bool
+        let reusedLocked: Bool
+        let maxW: Int
+        let maxH: Int
     }
 
     var effectiveWidth: Int { resolution.size?.0 ?? max(640, min(3840, customWidth)) }
@@ -281,12 +572,69 @@ final class GenshinLauncherState: ObservableObject {
         return (w, h, true)
     }
 
-    var displayWidth: Int { isRunning && launchedWidth > 0 ? launchedWidth : effectiveWidth }
-    var displayHeight: Int { isRunning && launchedHeight > 0 ? launchedHeight : effectiveHeight }
+    private static func parseSizeKey(_ value: String) -> (Int, Int)? {
+        let parts = value.split(separator: "x")
+        guard parts.count == 2, let w = Int(parts[0]), let h = Int(parts[1]), w >= 640, h >= 360 else { return nil }
+        return (w, h)
+    }
+
+    /// Computes a stable launch window size. When clamping is needed, reuses a previously persisted
+    /// clamped size if it still fits the current screen and stays close to the newly computed size,
+    /// avoiding shader recompilation when Dock visibility or display layout shifts slightly.
+    func resolveLaunchSize(persist: Bool = false) -> ResolvedLaunchSize {
+        let reqW = effectiveWidth
+        let reqH = effectiveHeight
+        let (maxW, maxH) = Self.maxFittingContentSize()
+        if reqW <= maxW && reqH <= maxH {
+            return ResolvedLaunchSize(width: reqW, height: reqH, adjusted: false, reusedLocked: false, maxW: maxW, maxH: maxH)
+        }
+
+        let fresh = Self.fitContentSize(reqW, reqH)
+        let key = "\(reqW)x\(reqH)"
+        if let saved = lockedFittedSizes[key], let (cw, ch) = Self.parseSizeKey(saved) {
+            let stillFits = cw <= maxW && ch <= maxH
+            let closeToFresh = cw >= max(640, fresh.width - 160) && ch >= max(360, fresh.height - 96)
+            if stillFits && closeToFresh {
+                return ResolvedLaunchSize(width: cw, height: ch, adjusted: true, reusedLocked: true, maxW: maxW, maxH: maxH)
+            }
+        }
+
+        if persist {
+            lockedFittedSizes[key] = "\(fresh.width)x\(fresh.height)"
+        }
+        return ResolvedLaunchSize(width: fresh.width, height: fresh.height, adjusted: true, reusedLocked: false, maxW: maxW, maxH: maxH)
+    }
+
+    func resetLockedWindowSizes() {
+        lockedFittedSizes.removeAll()
+    }
+
+    /// Effective Retina backing scale capped by physical screen dimensions (mirrors runtime launchIfReady).
+    static func effectiveRetinaScale(windowWidth: Int, windowHeight: Int, retinaEnabled: Bool) -> Double {
+        guard retinaEnabled else { return 1.0 }
+        var backing = Double(NSScreen.main?.backingScaleFactor ?? 2.0)
+        if backing > 1.0, windowWidth > 0, windowHeight > 0, let scr = NSScreen.main {
+            let maxB = min(Double(scr.frame.size.width) / Double(windowWidth),
+                           Double(scr.frame.size.height) / Double(windowHeight))
+            if maxB > 0 && backing > maxB {
+                backing = maxB
+            }
+        }
+        return backing
+    }
+
+    var displayWidth: Int { isRunning && launchedWidth > 0 ? launchedWidth : resolveLaunchSize().width }
+    var displayHeight: Int { isRunning && launchedHeight > 0 ? launchedHeight : resolveLaunchSize().height }
 
     var metalPixelSizeText: String {
-        let s = retina2x ? Int(NSScreen.main?.backingScaleFactor ?? 2) : 1
-        return "\(effectiveWidth * s) × \(effectiveHeight * s) px"
+        let sz = resolveLaunchSize()
+        let scale = Self.effectiveRetinaScale(windowWidth: sz.width, windowHeight: sz.height, retinaEnabled: retina2x)
+        let pw = Int(Double(sz.width) * scale)
+        let ph = Int(Double(sz.height) * scale)
+        if retina2x {
+            return String(format: "%d × %d px (%.2gx)", pw, ph, scale)
+        }
+        return "\(pw) × \(ph) px"
     }
 
     var apkFileName: String {
@@ -302,53 +650,110 @@ final class GenshinLauncherState: ObservableObject {
 
     // MARK: - Genshin APK Auto-Scan & Verification
 
-    static func scanDownloadsForGenshinAPK() -> String? {
-        let fm = FileManager.default
-        let searchDirs = [
-            fm.urls(for: .downloadsDirectory, in: .userDomainMask).first,
-            fm.urls(for: .desktopDirectory, in: .userDomainMask).first
-        ].compactMap { $0 }
+    private static func isPermissionError(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain && ns.code == NSFileReadNoPermissionError { return true }
+        if ns.domain == NSPOSIXErrorDomain && (ns.code == Int(EPERM) || ns.code == Int(EACCES)) { return true }
+        if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isPermissionError(underlying)
+        }
+        return false
+    }
 
+    static func scanDownloadsForGenshinAPK(extraBookmark: Data? = nil, extraDir: URL? = nil) -> APKScanOutcome {
+        let fm = FileManager.default
+        var searchDirs: [(URL, Bool)] = [] // (url, stopSecurityScopeAfter)
+
+        if let extraDir {
+            searchDirs.append((extraDir, false))
+        }
+        if let bookmark = extraBookmark {
+            var stale = false
+            if let resolved = try? URL(
+                resolvingBookmarkData: bookmark,
+                options: [.withoutUI],
+                relativeTo: nil,
+                bookmarkDataIsStale: &stale
+            ) {
+                let started = resolved.startAccessingSecurityScopedResource()
+                searchDirs.append((resolved, started))
+            }
+        }
+        if let dl = fm.urls(for: .downloadsDirectory, in: .userDomainMask).first {
+            searchDirs.append((dl, false))
+        }
+        if let dt = fm.urls(for: .desktopDirectory, in: .userDomainMask).first {
+            searchDirs.append((dt, false))
+        }
+
+        defer {
+            for (u, stop) in searchDirs where stop {
+                u.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        var seenPaths = Set<String>()
         var candidates: [(URL, Date)] = []
+        var deniedDirs: [String] = []
         // Bound the scan so a slow mount cannot keep a worker busy indefinitely.
         let deadline = Date().addingTimeInterval(3)
-        for dir in searchDirs {
+        for (dir, _) in searchDirs {
+            let stdPath = dir.standardizedFileURL.path
+            guard !seenPaths.contains(stdPath) else { continue }
+            seenPaths.insert(stdPath)
             guard Date() < deadline else { break }
-            guard let items = try? fm.contentsOfDirectory(
-                at: dir,
-                includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
-                options: [.skipsHiddenFiles]
-            ) else { continue }
-            for url in items where url.pathExtension.lowercased() == "apk" {
-                guard Date() < deadline else { break }
-                let name = url.lastPathComponent.lowercased()
-                let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-                let size = vals?.fileSize ?? 0
-                // Genshin APKs are > 200 MB and typically named ys_*.apk / yuanshen / genshin / bilibili
-                if size > 150_000_000 && (name.hasPrefix("ys_") || name.contains("yuanshen") || name.contains("genshin") || name.contains("bilibili")) {
-                    candidates.append((url, vals?.contentModificationDate ?? .distantPast))
+            do {
+                let items = try fm.contentsOfDirectory(
+                    at: dir,
+                    includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+                    options: [.skipsHiddenFiles]
+                )
+                for url in items where url.pathExtension.lowercased() == "apk" {
+                    guard Date() < deadline else { break }
+                    let name = url.lastPathComponent.lowercased()
+                    let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                    let size = vals?.fileSize ?? 0
+                    // Genshin APKs are > 150 MB and typically named ys_*.apk / yuanshen / genshin / bilibili
+                    if size > 150_000_000 && (name.hasPrefix("ys_") || name.contains("yuanshen") || name.contains("genshin") || name.contains("bilibili")) {
+                        candidates.append((url, vals?.contentModificationDate ?? .distantPast))
+                    }
+                }
+            } catch {
+                if isPermissionError(error) {
+                    deniedDirs.append(dir.lastPathComponent)
                 }
             }
         }
         candidates.sort { $0.1 > $1.1 }
-        return candidates.first?.0.path
+        if let best = candidates.first?.0.path {
+            return .found(best)
+        }
+        if !deniedDirs.isEmpty {
+            return .permissionDenied("系统未授权访问「\(deniedDirs.joined(separator: "、"))」文件夹。")
+        }
+        return .notFound
     }
 
-    func autoScanAPK() {
+    func autoScanAPK(extraDir: URL? = nil) {
         guard !isScanningAPK else { return }
         isScanningAPK = true
         scanToken += 1
         let token = scanToken
+        let bookmark = defaults.data(forKey: "gb_scanFolderBookmark")
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let found = Self.scanDownloadsForGenshinAPK()
+            let outcome = Self.scanDownloadsForGenshinAPK(extraBookmark: bookmark, extraDir: extraDir)
             DispatchQueue.main.async {
                 guard let self, self.scanToken == token else { return }
                 self.isScanningAPK = false
-                if let found {
+                switch outcome {
+                case .found(let found):
                     self.apkPath = found
-                } else {
-                    self.alertMessage = "未在「下载」或「桌面」目录自动发现原神 B服安装包（ys_*.apk）。\n\n请手动点击「选择 APK」指定文件，或点击「下载 B服官方 APK」前往 B站游戏中心获取。"
+                case .permissionDenied(let reason):
+                    self.downloadsPermissionMessage = "\(reason)\n\n你可以前往「系统设置 → 隐私与安全性 → 文件与文件夹」开启权限，或直接点击下方「授权目录扫描」选择下载文件夹。"
+                    self.showDownloadsPermissionAlert = true
+                case .notFound:
+                    self.alertMessage = "未在「下载」或「桌面」目录自动发现原神 B服安装包（ys_*.apk）。\n\n请手动点击「选择 APK」指定文件，或点击「下载官方 B服 APK」前往 B站游戏中心获取。"
                 }
             }
         }
@@ -357,7 +762,49 @@ final class GenshinLauncherState: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
             guard let self, self.scanToken == token, self.isScanningAPK else { return }
             self.isScanningAPK = false
-            self.alertMessage = "扫描超时：下载目录响应缓慢（可能需要授予「下载文件夹」访问权限）。\n\n请点击「选择 APK」手动指定文件。"
+            self.downloadsPermissionMessage = "扫描超时：下载目录响应缓慢，或正在等待 macOS「文件和文件夹」授权。\n\n你可以前往系统设置授权「下载文件夹」，或手动授权目录 / 直接选择 APK 文件。"
+            self.showDownloadsPermissionAlert = true
+        }
+    }
+
+    func openFilesAndFoldersPrivacySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func pickScanFolderAndRescan() {
+        let panel = NSOpenPanel()
+        panel.title = "选择包含原神 APK 的文件夹（如「下载」）"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        if let dl = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first {
+            panel.directoryURL = dl
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            if let bm = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+                defaults.set(bm, forKey: "gb_scanFolderBookmark")
+            }
+            autoScanAPK(extraDir: url)
+        }
+    }
+
+    private static func readManifestFromAPK(at path: String) -> AndroidManifestInfo? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        p.arguments = ["-p", path, "AndroidManifest.xml"]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = Pipe()
+        do {
+            try p.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            guard p.terminationStatus == 0, !data.isEmpty else { return nil }
+            return AndroidManifestParser.parse(data)
+        } catch {
+            return nil
         }
     }
 
@@ -374,7 +821,7 @@ final class GenshinLauncherState: ObservableObject {
 
         apkValidation = .checking
         DispatchQueue.global(qos: .userInitiated).async {
-            // Fast central-directory listing via /usr/bin/zipinfo -1 (takes < 50 ms even on 500 MB APK)
+            // 1. Fast central-directory listing via /usr/bin/zipinfo -1 (takes < 50 ms even on 500 MB APK)
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/zipinfo")
             p.arguments = ["-1", path]
@@ -398,25 +845,49 @@ final class GenshinLauncherState: ObservableObject {
                 return
             }
 
-            let hasArm64Yuanshen = output.contains("lib/arm64-v8a/libyuanshen.so")
-            let hasBiliSDK = output.contains("assets/bili") || output.contains("bilibili") || output.contains("gsc_") || URL(fileURLWithPath: path).lastPathComponent.lowercased().contains("ys_")
+            // 2. Parse binary AndroidManifest.xml for real package name & version metadata
+            let manifest = (zipStatus == 0 && output.contains("AndroidManifest.xml"))
+                ? Self.readManifestFromAPK(at: path)
+                : nil
 
-            // Extract version like 7.2.0 from filename if present
+            let hasArm64Yuanshen = output.contains("lib/arm64-v8a/libyuanshen.so")
+            let hasBiliSDK = output.contains("assets/bili") || output.contains("bilibili") || output.contains("gsc_")
+                || URL(fileURLWithPath: path).lastPathComponent.lowercased().contains("ys_")
+
+            // Prefer manifest versionName (trim build suffix like 7.2.0_48751704 -> 7.2.0), fall back to filename
             var version: String? = nil
-            let fname = URL(fileURLWithPath: path).lastPathComponent
-            if let range = fname.range(of: #"\d+\.\d+\.\d+"#, options: .regularExpression) {
-                version = String(fname[range])
+            if let vName = manifest?.versionName, !vName.isEmpty {
+                if let range = vName.range(of: #"\d+\.\d+\.\d+"#, options: .regularExpression) {
+                    version = String(vName[range])
+                } else {
+                    version = vName
+                }
+            } else {
+                let fname = URL(fileURLWithPath: path).lastPathComponent
+                if let range = fname.range(of: #"\d+\.\d+\.\d+"#, options: .regularExpression) {
+                    version = String(fname[range])
+                }
             }
 
             let result: ApkValidation
             if zipStatus != 0 || output.isEmpty {
                 result = .invalid(reason: "无法读取 APK 压缩结构（文件可能已损坏或不是 APK）")
             } else if !hasArm64Yuanshen {
-                result = .invalid(reason: "非原神 ARM64 安装包（缺少 libyuanshen.so）")
+                if let pkg = manifest?.packageName, !pkg.isEmpty {
+                    result = .invalid(reason: "非原神 ARM64 安装包（包名：\(pkg)）")
+                } else {
+                    result = .invalid(reason: "非原神 ARM64 安装包（缺少 libyuanshen.so）")
+                }
+            } else if let pkg = manifest?.packageName, !pkg.isEmpty {
+                if pkg == Self.genshinPackage {
+                    result = .validBilibili(version: version, versionCode: manifest?.versionCode)
+                } else {
+                    result = .validOtherGenshin(packageName: pkg, version: version)
+                }
             } else if hasBiliSDK {
-                result = .validBilibili(version: version)
+                result = .validBilibili(version: version, versionCode: manifest?.versionCode)
             } else {
-                result = .validGenericGenshin(version: version)
+                result = .validOtherGenshin(packageName: nil, version: version)
             }
 
             DispatchQueue.main.async {
@@ -427,7 +898,30 @@ final class GenshinLauncherState: ObservableObject {
         }
     }
 
-    // MARK: - Quality Presets
+    // MARK: - Quality Presets & Backend Switching
+
+    func requestBackendChange(_ target: RenderBackend, applyPresetResolution: Bool = false) {
+        if target == .angleExperimental && backend != .angleExperimental {
+            pendingAngleApplyPreset = applyPresetResolution
+            pendingAngleConfirmation = true
+            return
+        }
+        backend = target
+        if applyPresetResolution && target == .angleExperimental {
+            resolution = .p720
+            retina2x = false
+        }
+    }
+
+    func confirmAngleExperimental() {
+        backend = .angleExperimental
+        if pendingAngleApplyPreset {
+            resolution = .p720
+            retina2x = false
+        }
+        pendingAngleApplyPreset = false
+        pendingAngleConfirmation = false
+    }
 
     func applyPreset(_ id: String) {
         switch id {
@@ -442,7 +936,7 @@ final class GenshinLauncherState: ObservableObject {
         case "compat":
             backend = .vulkanCompat; resolution = .p720; retina2x = false
         case "angleExperimental":
-            backend = .angleExperimental; resolution = .p720; retina2x = false
+            requestBackendChange(.angleExperimental, applyPresetResolution: true)
         default:
             break
         }
@@ -499,12 +993,108 @@ final class GenshinLauncherState: ObservableObject {
         ))
     }
 
+    // MARK: - Persistent Log File Helpers
+
+    private static let allowedInheritedEnvKeys: [String] = [
+        "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE",
+        "TMPDIR", "SHELL", "__CF_USER_TEXT_ENCODING", "XPC_FLAGS", "XPC_SERVICE_NAME"
+    ]
+
+    var logsDirPath: String {
+        URL(fileURLWithPath: dataDir).appendingPathComponent("logs", isDirectory: true).path
+    }
+
+    private func openNewRuntimeLogFile(headerLines: [String]) -> String? {
+        let fm = FileManager.default
+        let dirURL = URL(fileURLWithPath: logsDirPath, isDirectory: true)
+        do {
+            try fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        } catch {
+            return nil
+        }
+
+        // Rotate old runtime logs to keep disk usage bounded
+        if let files = try? fm.contentsOfDirectory(
+            at: dirURL,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            let runtimeLogs = files
+                .filter { $0.lastPathComponent.hasPrefix("runtime-") && $0.pathExtension == "log" }
+                .sorted { lhs, rhs in
+                    let d1 = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    let d2 = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    return d1 > d2
+                }
+            if runtimeLogs.count >= maxRetainedLogFiles {
+                for old in runtimeLogs.dropFirst(maxRetainedLogFiles - 1) {
+                    try? fm.removeItem(at: old)
+                }
+            }
+        }
+
+        let fileURL = dirURL.appendingPathComponent("runtime-\(Self.fileTimestampNow()).log")
+        fm.createFile(atPath: fileURL.path, contents: nil)
+        guard let fh = try? FileHandle(forWritingTo: fileURL) else { return nil }
+        self.logFileHandle = fh
+
+        let initialText = headerLines.joined(separator: "\n") + "\n"
+        if let data = initialText.data(using: .utf8) {
+            logFileQueue.async {
+                try? fh.write(contentsOf: data)
+            }
+        }
+        return fileURL.path
+    }
+
+    private func writeRawLogToFile(_ data: Data) {
+        guard let fh = logFileHandle, !data.isEmpty else { return }
+        logFileQueue.async {
+            try? fh.write(contentsOf: data)
+        }
+    }
+
+    private func writeLinesToLogFile(_ lines: [String]) {
+        guard let fh = logFileHandle, !lines.isEmpty else { return }
+        let text = lines.joined(separator: "\n") + "\n"
+        guard let data = text.data(using: .utf8) else { return }
+        logFileQueue.async {
+            try? fh.write(contentsOf: data)
+        }
+    }
+
+    private func closeRuntimeLogFile(saveCrashCopy: Bool, exitStatus: Int32, terminationReason: Process.TerminationReason) {
+        let fh = self.logFileHandle
+        let logPath = self.currentLogFilePath
+        let logsDir = self.logsDirPath
+        self.logFileHandle = nil
+
+        logFileQueue.async {
+            if let fh {
+                try? fh.synchronize()
+                try? fh.close()
+            }
+            guard saveCrashCopy, let logPath else { return }
+            let crashURL = URL(fileURLWithPath: logsDir, isDirectory: true)
+                .appendingPathComponent("crash-\(Self.fileTimestampNow()).log")
+            let reasonStr = (terminationReason == .uncaughtSignal) ? "signal" : "exit"
+            let header = "=== 原神 B服 异常退出日志 (\(Self.timestampNow())) ===\n退出原因: \(reasonStr) (code=\(exitStatus))\n完整运行日志来源: \(logPath)\n\n"
+            if let body = try? String(contentsOfFile: logPath, encoding: .utf8) {
+                try? (header + body).write(to: crashURL, atomically: true, encoding: .utf8)
+            }
+        }
+    }
+
     // MARK: - Launch / Stop
 
     func launch() {
         guard !isRunning else { return }
         guard apkValidation.canLaunch else {
             alertMessage = "请先选择有效的《原神》B服 Android ARM64 安装包（.apk）。"
+            return
+        }
+        if let err = Self.validateDataDir(dataDir) {
+            alertMessage = "数据目录无效：\(err)"
             return
         }
 
@@ -521,19 +1111,28 @@ final class GenshinLauncherState: ObservableObject {
             return
         }
 
-        let fitted = Self.fitContentSize(effectiveWidth, effectiveHeight)
-        let launchW = fitted.width
-        let launchH = fitted.height
-        let pixelScale = retina2x ? Int(NSScreen.main?.backingScaleFactor ?? 2) : 1
-        let pixelSizeText = "\(launchW * pixelScale) × \(launchH * pixelScale) px"
+        let resolved = resolveLaunchSize(persist: true)
+        let launchW = resolved.width
+        let launchH = resolved.height
+        let pixelScale = Self.effectiveRetinaScale(windowWidth: launchW, windowHeight: launchH, retinaEnabled: retina2x)
+        let pixelSizeText = retina2x
+            ? String(format: "%d × %d px (%.2gx)", Int(Double(launchW) * pixelScale), Int(Double(launchH) * pixelScale), pixelScale)
+            : "\(launchW) × \(launchH) px"
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: paths.runtimeBinary)
         proc.arguments = [apkPath, "\(launchW)", "\(launchH)", String(format: "%.2f", uiDensity)]
 
-        var env = ProcessInfo.processInfo.environment
-        for k in ["TL_AUDIO_MUTE", "TL_NO_ZEROCOPY", "TL_FULLSCREEN", "TL_VK_TRACE", "TL_VERBOSE", "MVK_CONFIG_LOG_LEVEL"] {
-            env.removeValue(forKey: k)
+        // Whitelist inherited environment variables to avoid leaking host secrets/tokens to the runtime
+        let parentEnv = ProcessInfo.processInfo.environment
+        var env: [String: String] = [:]
+        for key in Self.allowedInheritedEnvKeys {
+            if let value = parentEnv[key] {
+                env[key] = value
+            }
+        }
+        if env["PATH"] == nil {
+            env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
         }
 
         env["TL_ART"] = paths.artDir
@@ -573,17 +1172,28 @@ final class GenshinLauncherState: ObservableObject {
         proc.standardError = pipe
         self.outputPipe = pipe
 
-        logLines = [
+        var headerLines = [
             "=== 原神 B服 启动日志 (\(Self.timestampNow())) ===",
-            "安装包: \(apkFileName) (\(apkSizeText))",
-            "图形: \(backend.shortName) | 窗口: \(launchW)×\(launchH) | Retina: \(retina2x ? "2x" : "1x") (\(pixelSizeText))",
+            "安装包: \(apkFileName) (\(apkSizeText)) [\(apkValidation.badgeText)]",
+            "图形: \(backend.shortName) | 窗口: \(launchW)×\(launchH) | Retina: \(retina2x ? "开启" : "1x") (\(pixelSizeText))",
             "数据目录: \(dataDir)",
-            "音频: \(audioEnabled ? "开启 (AudioToolbox 48kHz)" : "静音") | 视角灵敏度: \(String(format: "%.1fx", camSensitivity))",
-            ""
+            "音频: \(audioEnabled ? "开启 (AudioToolbox 48kHz)" : "静音") | 视角灵敏度: \(String(format: "%.1fx", camSensitivity))"
         ]
-        if fitted.adjusted {
-            logLines.insert("注意: 当前屏幕可用区域无法容纳 \(effectiveWidth)×\(effectiveHeight)，已自动等比调整为 \(launchW)×\(launchH)（避免窗口被系统压缩造成鼠标点击错位）。", at: 2)
+        if resolved.adjusted {
+            if resolved.reusedLocked {
+                headerLines.insert("注意: 沿用已锁定的稳定窗口尺寸 \(launchW)×\(launchH)（请求 \(effectiveWidth)×\(effectiveHeight)，避免屏幕微调触发着色器重编译）。", at: 2)
+            } else {
+                headerLines.insert("注意: 当前屏幕可用区域无法容纳 \(effectiveWidth)×\(effectiveHeight)，已自动等比调整并锁定为 \(launchW)×\(launchH)。", at: 2)
+            }
         }
+        let logFile = openNewRuntimeLogFile(headerLines: headerLines + [""])
+        currentLogFilePath = logFile
+        if let logFile {
+            headerLines.append("日志文件: \(logFile)")
+        }
+        headerLines.append("")
+
+        logLines = headerLines
         launchedWidth = launchW
         launchedHeight = launchH
         lastExitStatus = nil
@@ -596,6 +1206,7 @@ final class GenshinLauncherState: ObservableObject {
                 handle.readabilityHandler = nil
                 return
             }
+            self?.writeRawLogToFile(data)
             if let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .ascii) {
                 let parts = text.components(separatedBy: .newlines)
                 DispatchQueue.main.async { self?.appendLogs(parts) }
@@ -610,12 +1221,16 @@ final class GenshinLauncherState: ObservableObject {
                 self.timer?.invalidate()
                 self.timer = nil
                 self.lastExitStatus = p.terminationStatus
-                if p.terminationStatus == 0 || (p.terminationReason == .uncaughtSignal && p.terminationStatus == SIGTERM) {
+                let normalExit = p.terminationStatus == 0 || (p.terminationReason == .uncaughtSignal && p.terminationStatus == SIGTERM)
+                if normalExit {
                     self.statusText = "原神已正常退出"
                 } else {
-                    self.statusText = "进程异常退出（退出码 \(p.terminationStatus)），请查看日志"
+                    self.statusText = "进程异常退出（退出码 \(p.terminationStatus)），已保存崩溃日志"
                 }
-                self.appendLogs(["", "=== 进程结束 (status=\(p.terminationStatus)) ==="])
+                let footer = ["", "=== 进程结束 (status=\(p.terminationStatus), reason=\(p.terminationReason == .uncaughtSignal ? "signal" : "exit")) ==="]
+                self.appendLogs(footer)
+                self.writeLinesToLogFile(footer)
+                self.closeRuntimeLogFile(saveCrashCopy: !normalExit, exitStatus: p.terminationStatus, terminationReason: p.terminationReason)
                 self.process = nil
                 self.refreshDataDirSize()
             }
@@ -631,6 +1246,7 @@ final class GenshinLauncherState: ObservableObject {
             }
         } catch {
             fh.readabilityHandler = nil
+            closeRuntimeLogFile(saveCrashCopy: false, exitStatus: -1, terminationReason: .exit)
             alertMessage = "启动失败：\(error.localizedDescription)"
         }
     }
@@ -665,8 +1281,24 @@ final class GenshinLauncherState: ObservableObject {
         panel.nameFieldStringValue = "genshin-bili-mac-log-\(Int(Date().timeIntervalSince1970)).txt"
         panel.allowedContentTypes = [.plainText]
         if panel.runModal() == .OK, let url = panel.url {
-            try? logLines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+            // Prefer the full persisted log file when available so early startup lines are preserved
+            if let path = currentLogFilePath,
+               let fullContent = try? String(contentsOfFile: path, encoding: .utf8),
+               !fullContent.isEmpty {
+                try? fullContent.write(to: url, atomically: true, encoding: .utf8)
+            } else {
+                try? logLines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+            }
         }
+    }
+
+    func openLogsDir() {
+        guard Self.validateDataDir(dataDir) == nil else {
+            alertMessage = "请先配置有效的数据目录。"
+            return
+        }
+        try? FileManager.default.createDirectory(atPath: logsDirPath, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(URL(fileURLWithPath: logsDirPath))
     }
 
     // MARK: - Pickers & Storage Tools
@@ -691,10 +1323,18 @@ final class GenshinLauncherState: ObservableObject {
         if FileManager.default.fileExists(atPath: dataDir) {
             panel.directoryURL = URL(fileURLWithPath: dataDir)
         }
-        if panel.runModal() == .OK, let url = panel.url { dataDir = url.path }
+        if panel.runModal() == .OK, let url = panel.url {
+            if let err = updateDataDir(url.path) {
+                alertMessage = err
+            }
+        }
     }
 
     func openDataDir() {
+        if let err = Self.validateDataDir(dataDir) {
+            alertMessage = err
+            return
+        }
         try? FileManager.default.createDirectory(atPath: dataDir, withIntermediateDirectories: true)
         NSWorkspace.shared.open(URL(fileURLWithPath: dataDir))
     }
@@ -708,7 +1348,13 @@ final class GenshinLauncherState: ObservableObject {
             alertMessage = "请先停止游戏后再清理缓存。"
             return
         }
+        if let err = Self.validateDataDir(dataDir) {
+            alertMessage = "拒绝清理缓存：\(err)"
+            return
+        }
         let fm = FileManager.default
+        let resolvedBase = URL(fileURLWithPath: dataDir).resolvingSymlinksInPath().path
+        let basePrefix = resolvedBase.hasSuffix("/") ? resolvedBase : resolvedBase + "/"
         let cacheDirs = [
             URL(fileURLWithPath: dataDir).appendingPathComponent("cache"),
             URL(fileURLWithPath: dataDir).appendingPathComponent("code_cache"),
@@ -716,6 +1362,9 @@ final class GenshinLauncherState: ObservableObject {
         ]
         var cleared = 0
         for dir in cacheDirs where fm.fileExists(atPath: dir.path) {
+            let resolvedTarget = dir.resolvingSymlinksInPath().path
+            // Ensure symlink traversal cannot escape the validated data directory
+            guard resolvedTarget.hasPrefix(basePrefix) else { continue }
             if (try? fm.removeItem(at: dir)) != nil { cleared += 1 }
         }
         refreshDataDirSize()
@@ -724,31 +1373,47 @@ final class GenshinLauncherState: ObservableObject {
 
     func refreshDataDirSize() {
         let path = dataDir
+        dataSizeToken += 1
+        let token = dataSizeToken
+
+        if let err = Self.validateDataDir(path) {
+            dataDirSizeText = "路径无效（\(err)）"
+            return
+        }
         dataDirSizeText = "计算中..."
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             let fm = FileManager.default
             guard fm.fileExists(atPath: path) else {
                 DispatchQueue.main.async {
-                    if self.dataDir == path { self.dataDirSizeText = "尚未下载（首次启动自动创建）" }
+                    guard let self, self.dataSizeToken == token else { return }
+                    self.dataDirSizeText = "尚未下载（首次启动自动创建）"
                 }
                 return
             }
             var total: Int64 = 0
+            var timedOut = false
+            let deadline = Date().addingTimeInterval(8)
             if let e = fm.enumerator(
                 at: URL(fileURLWithPath: path),
                 includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
                 options: [.skipsHiddenFiles]
             ) {
                 for case let url as URL in e {
+                    if Date() > deadline {
+                        timedOut = true
+                        break
+                    }
                     if let v = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
                        v.isRegularFile == true, let sz = v.fileSize {
                         total += Int64(sz)
                     }
                 }
             }
-            let text = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+            let baseText = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+            let text = timedOut ? "≥ \(baseText)（目录较大）" : baseText
             DispatchQueue.main.async {
-                if self.dataDir == path { self.dataDirSizeText = text }
+                guard let self, self.dataSizeToken == token else { return }
+                self.dataDirSizeText = text
             }
         }
     }
@@ -756,6 +1421,12 @@ final class GenshinLauncherState: ObservableObject {
     static func timestampNow() -> String {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return f.string(from: Date())
+    }
+
+    static func fileTimestampNow() -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyyMMdd-HHmmss"
         return f.string(from: Date())
     }
 
@@ -794,6 +1465,31 @@ struct MainLauncherView: View {
             Button("确定", role: .cancel) { state.alertMessage = nil }
         } message: {
             Text(state.alertMessage ?? "")
+        }
+        .alert("启用 ANGLE 实验性渲染？", isPresented: $state.pendingAngleConfirmation) {
+            Button("取消", role: .cancel) {
+                state.pendingAngleApplyPreset = false
+                state.pendingAngleConfirmation = false
+            }
+            Button("仍然启用") {
+                state.confirmAngleExperimental()
+            }
+        } message: {
+            Text("ANGLE (OpenGL ES 3.0 → Metal) 为实验性路径，首次启动编译着色器通常需要数分钟，加载速度明显慢于 Vulkan。\n\n如仅需解决画面或零拷贝兼容问题，推荐优先使用「Vulkan 兼容」模式。确定切换到 ANGLE 实验性吗？")
+        }
+        .alert("需要文件夹访问权限", isPresented: $state.showDownloadsPermissionAlert) {
+            Button("前往系统设置授权") {
+                state.openFilesAndFoldersPrivacySettings()
+            }
+            Button("手动授权扫描目录...") {
+                state.pickScanFolderAndRescan()
+            }
+            Button("直接选择 APK...") {
+                state.pickAPK()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(state.downloadsPermissionMessage)
         }
     }
 
@@ -878,7 +1574,7 @@ struct MainLauncherView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(state.statusText)
                     .font(.system(size: 12, weight: .medium))
-                Text("\(state.backend.shortName) · \(state.displayWidth)×\(state.displayHeight)\(state.retina2x ? " (2x Retina)" : " (1x)") · \(state.audioEnabled ? "音频开启" : "已静音")")
+                Text("\(state.backend.shortName) · \(state.displayWidth)×\(state.displayHeight)\(state.retina2x ? " (视网膜)" : " (1x)") · \(state.audioEnabled ? "音频开启" : "已静音")")
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
             }
@@ -1072,8 +1768,8 @@ struct HomeTabView: View {
                             ) { state.applyPreset("fhd") }
 
                             QualityTile(
-                                title: "2K 视网膜",
-                                detail: "720p × 2x Retina",
+                                title: "视网膜高清",
+                                detail: "720p × 视网膜（按屏幕上限）",
                                 active: state.backend == .vulkan && state.resolution == .p720 && state.retina2x
                             ) { state.applyPreset("retina2k") }
 
@@ -1211,10 +1907,23 @@ struct SettingsTabView: View {
 
                 GroupBox("图形与分辨率") {
                     VStack(alignment: .leading, spacing: 11) {
-                        Picker("渲染引擎：", selection: $state.backend) {
+                        Picker("渲染引擎：", selection: Binding(
+                            get: { state.backend },
+                            set: { state.requestBackendChange($0) }
+                        )) {
                             ForEach(RenderBackend.allCases) { b in Text(b.title).tag(b) }
                         }
                         .pickerStyle(.radioGroup)
+
+                        if state.backend == .angleExperimental {
+                            HStack(spacing: 6) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundColor(.orange)
+                                Text("ANGLE 实验性路径首次编译着色器耗时较长（数分钟）；日常使用建议选择 Vulkan 默认或 Vulkan 兼容。")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.orange)
+                            }
+                        }
 
                         Divider()
 
@@ -1233,15 +1942,24 @@ struct SettingsTabView: View {
                             }
                         }
 
-                        let (maxW, maxH) = GenshinLauncherState.maxFittingContentSize()
-                        let fitted = GenshinLauncherState.fitContentSize(state.effectiveWidth, state.effectiveHeight)
-                        Text(fitted.adjusted
-                             ? "当前屏幕可用窗口上限：\(maxW)×\(maxH)。启动时会自动等比缩小到 \(fitted.width)×\(fitted.height)，避免窗口被系统压缩导致点击错位。"
-                             : "当前屏幕可用窗口上限：\(maxW)×\(maxH)。")
-                            .font(.system(size: 11))
-                            .foregroundColor(fitted.adjusted ? .orange : .secondary)
+                        let resolved = state.resolveLaunchSize()
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(resolved.adjusted
+                                 ? (resolved.reusedLocked
+                                    ? "当前屏幕可用上限：\(resolved.maxW)×\(resolved.maxH)。已锁定稳定尺寸 \(resolved.width)×\(resolved.height)，避免 Dock/多屏微调触发重复编译。"
+                                    : "当前屏幕可用上限：\(resolved.maxW)×\(resolved.maxH)。启动时将自动等比缩小并锁定为 \(resolved.width)×\(resolved.height)，避免系统压缩导致点击错位。")
+                                 : "当前屏幕可用窗口上限：\(resolved.maxW)×\(resolved.maxH)。")
+                                .font(.system(size: 11))
+                                .foregroundColor(resolved.adjusted ? .orange : .secondary)
+                            if !state.lockedFittedSizes.isEmpty {
+                                Spacer()
+                                Button("重新适配屏幕") { state.resetLockedWindowSizes() }
+                                    .font(.system(size: 11))
+                                    .controlSize(.small)
+                            }
+                        }
 
-                        Toggle("开启 Retina 2x 视网膜采样（当前渲染：\(state.metalPixelSizeText)）", isOn: $state.retina2x)
+                        Toggle("开启视网膜高分采样（按屏幕上限，当前渲染：\(state.metalPixelSizeText)）", isOn: $state.retina2x)
                         Toggle("启动后自动全屏（游戏中可随时按 ⌘F 切换）", isOn: $state.launchFullscreen)
 
                         HStack {
@@ -1325,11 +2043,24 @@ struct DiagnosticsTabView: View {
                     HStack {
                         Text("存储路径：")
                             .frame(width: 72, alignment: .leading)
-                        TextField("", text: $state.dataDir)
+                        TextField("", text: $state.editingDataDir)
                             .textFieldStyle(.roundedBorder)
+                            .onSubmit { _ = state.updateDataDir(state.editingDataDir) }
+                            .onChange(of: state.editingDataDir) { val in
+                                state.dataDirValidationError = GenshinLauncherState.validateDataDir(val)
+                            }
+                        if state.editingDataDir.trimmingCharacters(in: .whitespacesAndNewlines) != state.dataDir {
+                            Button("应用") { _ = state.updateDataDir(state.editingDataDir) }
+                                .disabled(state.dataDirValidationError != nil)
+                        }
                         Button("选择...") { state.pickDataDir() }
                         Button("打开") { state.openDataDir() }
-                        Button("默认") { state.dataDir = GenshinLauncherState.defaultDataDir }
+                        Button("默认") { _ = state.updateDataDir(GenshinLauncherState.defaultDataDir) }
+                    }
+                    if let err = state.dataDirValidationError {
+                        Text(err)
+                            .font(.system(size: 11))
+                            .foregroundColor(.red)
                     }
                     HStack {
                         Text("已占用空间：\(state.dataDirSizeText)")
@@ -1351,12 +2082,21 @@ struct DiagnosticsTabView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Label("实时运行日志（最近 \(state.logLines.count) 行）", systemImage: "terminal")
+                    Label("实时运行日志（内存显示最近 \(state.logLines.count) 行 · 全量自动落盘）", systemImage: "terminal")
                         .font(.system(size: 13, weight: .semibold))
                     Spacer()
+                    Button("打开日志目录") { state.openLogsDir() }
                     Button("复制日志") { state.copyLogs() }.disabled(state.logLines.isEmpty)
-                    Button("导出日志...") { state.exportLogs() }.disabled(state.logLines.isEmpty)
+                    Button("导出日志...") { state.exportLogs() }.disabled(state.logLines.isEmpty && state.currentLogFilePath == nil)
                     Button("清空") { state.clearLogs() }.disabled(state.logLines.isEmpty)
+                }
+
+                if let logPath = state.currentLogFilePath {
+                    Text("当前完整日志文件：\(logPath)（对外分享日志前请注意检查并脱敏设备/账号信息）")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
 
                 ScrollViewReader { proxy in
@@ -1448,6 +2188,56 @@ final class GenshinAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
         NSApp.mainMenu = mainMenu
     }
+}
+
+// MARK: - Single Instance Guard
+
+final class SingleInstanceGuard {
+    private var lockFd: Int32 = -1
+
+    /// Ensures only one launcher instance runs at a time.
+    /// If another instance is already running, brings it to the front and returns false.
+    func acquireOrActivateExisting() -> Bool {
+        let myPid = ProcessInfo.processInfo.processIdentifier
+        let bundleId = Bundle.main.bundleIdentifier ?? "io.github.genshinbili.mac"
+
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
+            .filter { $0.processIdentifier != myPid && !$0.isTerminated }
+        if let existing = others.first {
+            existing.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+            return false
+        }
+
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        try? FileManager.default.createDirectory(at: caches, withIntermediateDirectories: true)
+        let lockPath = caches.appendingPathComponent("\(bundleId).lock").path
+        let fd = open(lockPath, O_CREAT | O_RDWR, 0o600)
+        if fd >= 0 {
+            if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+                close(fd)
+                if let existing = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
+                    .first(where: { $0.processIdentifier != myPid && !$0.isTerminated }) {
+                    existing.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+                }
+                return false
+            }
+            lockFd = fd
+        }
+        return true
+    }
+
+    deinit {
+        if lockFd >= 0 {
+            flock(lockFd, LOCK_UN)
+            close(lockFd)
+        }
+    }
+}
+
+let singleInstanceGuard = SingleInstanceGuard()
+if !singleInstanceGuard.acquireOrActivateExisting() {
+    exit(0)
 }
 
 let app = NSApplication.shared
