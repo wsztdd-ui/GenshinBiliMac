@@ -10,18 +10,21 @@ import UniformTypeIdentifiers
 
 enum RenderBackend: String, CaseIterable, Identifiable {
     case vulkan = "vulkan"
-    case angle  = "angle"
+    case vulkanCompat = "vulkan-compat"
+    case angleExperimental = "angle-experimental"
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .vulkan: return "Vulkan 1.2 (MoltenVK → Metal · 推荐高画质)"
-        case .angle:  return "OpenGL ES 3.0 (ANGLE → Metal · 兼容备用)"
+        case .vulkan:            return "Vulkan 1.2 (MoltenVK → Metal · 推荐高画质)"
+        case .vulkanCompat:      return "Vulkan 兼容（关闭零拷贝 · 兼容备用）"
+        case .angleExperimental: return "OpenGL ES 3.0 (ANGLE → Metal · 实验性，首次编译慢)"
         }
     }
     var shortName: String {
         switch self {
-        case .vulkan: return "Vulkan / Metal"
-        case .angle:  return "ANGLE / Metal"
+        case .vulkan:            return "Vulkan / Metal"
+        case .vulkanCompat:      return "Vulkan 兼容"
+        case .angleExperimental: return "ANGLE 实验性"
         }
     }
 }
@@ -182,7 +185,14 @@ final class GenshinLauncherState: ObservableObject {
         self.memoryGB = Int(round(Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0))
 
         self.apkPath = defaults.string(forKey: "gb_apkPath") ?? ""
-        self.backend = RenderBackend(rawValue: defaults.string(forKey: "gb_backend") ?? "") ?? .vulkan
+        // 旧版本的 "angle" 是「兼容模式」，v1.0.4 起该档位改为 Vulkan 兼容（关闭零拷贝）；
+        // 旧的 ANGLE 选择迁移到新的兼容档位，实验性 ANGLE 需要显式选择 "angle-experimental"。
+        let savedBackend = defaults.string(forKey: "gb_backend") ?? ""
+        if savedBackend == "angle" {
+            self.backend = .vulkanCompat
+        } else {
+            self.backend = RenderBackend(rawValue: savedBackend) ?? .vulkan
+        }
         self.resolution = ResolutionOption(rawValue: defaults.string(forKey: "gb_resolution") ?? "") ?? .p720
         let cw = defaults.integer(forKey: "gb_customW")
         let ch = defaults.integer(forKey: "gb_customH")
@@ -262,8 +272,12 @@ final class GenshinLauncherState: ObservableObject {
         let scale = min(Double(maxW) / Double(max(width, 1)), Double(maxH) / Double(max(height, 1)))
         var w = max(640, Int((Double(width) * scale).rounded(.down)))
         var h = max(360, Int((Double(height) * scale).rounded(.down)))
-        w -= w % 2
-        h -= h % 2
+        // Round down to multiples of 8 so a 2px change in the Dock/menu-bar visible area cannot
+        // produce a new window size (and a fresh shader/pipeline compile) on the next launch.
+        w -= w % 8
+        h -= h % 8
+        if w < 640 { w = 640 }
+        if h < 360 { h = 360 }
         return (w, h, true)
     }
 
@@ -426,7 +440,9 @@ final class GenshinLauncherState: ObservableObject {
         case "retina2k":
             backend = .vulkan; resolution = .p720; retina2x = true
         case "compat":
-            backend = .angle; resolution = .p720; retina2x = false
+            backend = .vulkanCompat; resolution = .p720; retina2x = false
+        case "angleExperimental":
+            backend = .angleExperimental; resolution = .p720; retina2x = false
         default:
             break
         }
@@ -536,8 +552,11 @@ final class GenshinLauncherState: ObservableObject {
         env["TL_RETINA"] = retina2x ? "1" : "0"
         env["TL_CAM_SENS"] = String(format: "%.2f", camSensitivity)
 
-        if backend == .vulkan, let mvk = paths.moltenVk {
+        if backend == .angleExperimental {
+            env["TL_VK"] = "0"
+        } else if let mvk = paths.moltenVk {
             env["TL_VK"] = mvk
+            if backend == .vulkanCompat { env["TL_NO_ZEROCOPY"] = "1" }
         } else {
             env["TL_VK"] = "0"
         }
@@ -1060,9 +1079,15 @@ struct HomeTabView: View {
 
                             QualityTile(
                                 title: "兼容模式",
-                                detail: "720p · ANGLE/Metal",
-                                active: state.backend == .angle
+                                detail: "720p · Vulkan 兼容（无零拷贝）",
+                                active: state.backend == .vulkanCompat
                             ) { state.applyPreset("compat") }
+
+                            QualityTile(
+                                title: "ANGLE 实验性",
+                                detail: "720p · 首次编译慢",
+                                active: state.backend == .angleExperimental
+                            ) { state.applyPreset("angleExperimental") }
                         }
 
                         Divider()
