@@ -22,7 +22,9 @@ env:
 jobs:
   build:
     name: Build & package DMG (arm64)
-    runs-on: macos-14
+    # macos-latest is arm64 and always points to a currently supported image;
+    # pinned legacy labels (e.g. macos-14) get retired and fail to schedule.
+    runs-on: macos-latest
     timeout-minutes: 90
     permissions:
       contents: read
