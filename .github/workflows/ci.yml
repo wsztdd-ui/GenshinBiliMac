@@ -92,8 +92,11 @@ jobs:
         run: |
           set -euxo pipefail
           DMG="dist/GenshinBiliMac-${VERSION}-arm64.dmg"
+          # mount-point sits at a varying system-entities index (0 is the disk
+          # image itself), so pick the first entity that actually mounted.
           MNT="$(hdiutil attach -nobrowse -readonly -plist "$DMG" \
-            | plutil -extract system-entities.0.mount-point raw -o - -)"
+            | plutil -convert json -o - - \
+            | python3 -c 'import json,sys; print(next(e["mount-point"] for e in json.load(sys.stdin)["system-entities"] if e.get("mount-point")))')"
           APP="$MNT/GenshinBiliMac.app"
           codesign --verify --deep --strict "$APP"
           test "$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")" = "$VERSION"
