@@ -2,6 +2,8 @@
 
 专为 **Apple Silicon（M1 / M2 / M3 / M4）Mac** 打造的**《原神》哔哩哔哩服**原生运行方案与桌面启动器（基于开源 [Husk](https://github.com/Leviidev/Husk) ARM64 兼容层）。
 
+[![CI](https://github.com/wsztdd-ui/GenshinBiliMac/actions/workflows/ci.yml/badge.svg)](https://github.com/wsztdd-ui/GenshinBiliMac/actions/workflows/ci.yml)
+
 > **免责声明 / Legal Notice**
 > 本项目及发布的 DMG 安装包**不包含任何《原神》游戏客户端（APK）、资源包或账号数据**。请从 [B站游戏中心](https://www.biligame.com/detail/?id=103496) 自行下载官方 Android ARM64 安装包。本项目仅实现操作系统 ABI / Metal 图形 / AudioToolbox 音频兼容层，不修改游戏逻辑，不绕过任何反作弊或保护机制。
 
@@ -85,6 +87,8 @@
 ## 从源码自行编译
 
 前置环境：Apple Silicon Mac + `xcode-select --install` + `brew install molten-vk` + ANGLE (`libEGL.dylib` / `libGLESv2.dylib`) + AOSP APEX 运行时 (`java-runtime/`、`android-system/`) + `husk-framework.dex`。
+
+**CI（GitHub Actions）**：推送到 `main` 会自动构建 DMG 并做签名/版本/`minos 13.0` 门禁校验；推送 `vX.Y.Z` tag 会自动发布 GitHub Release（DMG、sha256、源码包，发布说明取自仓库根 `RELEASE_NOTES.md`，发版前记得更新）。CI 所需的预编译资源包以固定 Release 附件（`runtime-assets-vN`）提供，内容与来源见 [docs/RUNTIME-ASSETS-PROVENANCE.md](docs/RUNTIME-ASSETS-PROVENANCE.md)；若配置了 Developer ID 公证 secrets 则自动改为签名 + 公证构建（未配置时保持 ad-hoc 签名）。
 
 ```bash
 # 1. 拉取上游 Leviidev/Husk 并应用本项目的 macOS 补丁

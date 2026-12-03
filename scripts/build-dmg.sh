@@ -112,6 +112,11 @@ cp "$BUILD_DIR/genshin-runtime" "$APP_BUNDLE/Contents/MacOS/genshin-runtime"
 chmod +x "$APP_BUNDLE/Contents/MacOS/${APP_NAME}" "$APP_BUNDLE/Contents/MacOS/genshin-runtime"
 cp "$BUILD_DIR/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 
+# Ship license texts alongside the binaries (GPL §2 + third-party attribution)
+cp "$REPO_ROOT/LICENSE" "$APP_BUNDLE/Contents/Resources/LICENSE"
+cp "$REPO_ROOT/THIRD_PARTY_LICENSES.md" "$APP_BUNDLE/Contents/Resources/THIRD_PARTY_LICENSES.md"
+cp -R "$REPO_ROOT/licenses" "$APP_BUNDLE/Contents/Resources/licenses"
+
 # Bundled Frameworks with portable @rpath install_names
 cp -L "$MOLTENVK_DYLIB" "$APP_BUNDLE/Contents/Frameworks/libMoltenVK.dylib"
 cp -L "$ANGLE_DIR/libEGL.dylib" "$APP_BUNDLE/Contents/Frameworks/libEGL.dylib"
@@ -183,7 +188,11 @@ cat > "$DMG_STAGING/原神B服-安装说明.txt" <<'EOF'
    - 支持 Xbox / PS4 / PS5 DualSense / Switch Pro 手柄蓝牙或有线即插即用
 
 开源协议：GPL-2.0-or-later（基于 Leviidev/Husk）
+完整开源许可证与第三方组件说明见应用包内 Resources/LICENSE、Resources/THIRD_PARTY_LICENSES.md 与 Resources/licenses/
 EOF
+
+# Keep a copy for the CI notarization re-pack step (.github/workflows/ci.yml)
+cp "$DMG_STAGING/原神B服-安装说明.txt" "$BUILD_DIR/原神B服-安装说明.txt"
 
 hdiutil create \
   -volname "GenshinBiliMac ${VERSION}" \

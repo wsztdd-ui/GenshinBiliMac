@@ -1,0 +1,209 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Pinned prebuilt runtime resources (AOSP APEX runtime, fonts/cacerts, ANGLE,
+  # MoltenVK, husk-framework.dex). CI cannot reproduce them from public sources;
+  # see docs/RUNTIME-ASSETS-PROVENANCE.md for contents & regeneration.
+  RUNTIME_ASSETS_TAG: runtime-assets-v1
+  RUNTIME_ASSETS_SHA256: 19749d36bebbeda69182a9e1e7c260eb180a2279bd805cb412f9eaf7b1b0c052
+
+jobs:
+  build:
+    name: Build & package DMG (arm64)
+    runs-on: macos-14
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    env:
+      # Notarization stays off until every Developer ID secret is configured
+      # (repo Settings → Secrets and variables → Actions):
+      #   MACOS_CERT_P12 (base64 of .p12) / MACOS_P12_PASSWORD /
+      #   MACOS_SIGN_IDENTITY ("Developer ID Application: ...") /
+      #   APPLE_NOTARY_KEY_ID / APPLE_NOTARY_ISSUER / APPLE_NOTARY_KEY (base64 of .p8)
+      HAS_NOTARY: ${{ secrets.MACOS_CERT_P12 != '' && secrets.MACOS_P12_PASSWORD != '' && secrets.MACOS_SIGN_IDENTITY != '' && secrets.APPLE_NOTARY_KEY_ID != '' && secrets.APPLE_NOTARY_ISSUER != '' && secrets.APPLE_NOTARY_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=0.0.0-ci${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Fetch pinned runtime assets
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl -fL --retry 3 -o runtime-assets.tar.gz \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RUNTIME_ASSETS_TAG}/runtime-assets.tar.gz"
+          echo "${RUNTIME_ASSETS_SHA256}  runtime-assets.tar.gz" | shasum -a 256 --check
+          tar -xzf runtime-assets.tar.gz
+          (cd runtime && shasum -a 256 --check ../runtime-assets.sha256)
+          du -sh runtime/*
+
+      - name: Clone & patch Husk (upstream clone with pinned fallback)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          if ! scripts/apply-husk-patch.sh; then
+            echo "==> Upstream clone failed; falling back to pinned Husk base tarball"
+            rm -rf vendor
+            mkdir -p vendor/Husk
+            curl -fL --retry 3 -o husk-base.tar.gz \
+              "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RUNTIME_ASSETS_TAG}/husk-base-29abb512.tar.gz"
+            tar -xzf husk-base.tar.gz -C vendor/Husk
+            ( cd vendor/Husk \
+              && git apply --check ../../patches/husk-mac.patch \
+              && git apply ../../patches/husk-mac.patch )
+          fi
+
+      - name: Build launcher, runtime & DMG
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          BUILD_NUM: ${{ github.run_number }}
+          MOLTENVK_DYLIB: ${{ github.workspace }}/runtime/molten-vk/libMoltenVK.dylib
+        run: scripts/build-dmg.sh
+
+      - name: Verify DMG (mount, signature, minos, version, licenses)
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euxo pipefail
+          DMG="dist/GenshinBiliMac-${VERSION}-arm64.dmg"
+          MNT="$(hdiutil attach -nobrowse -readonly -plist "$DMG" \
+            | plutil -extract system-entities.0.mount-point raw -o - -)"
+          APP="$MNT/GenshinBiliMac.app"
+          codesign --verify --deep --strict "$APP"
+          test "$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")" = "$VERSION"
+          otool -l "$APP/Contents/MacOS/GenshinBiliMac" | grep -q 'minos 13.0'
+          otool -l "$APP/Contents/MacOS/genshin-runtime" | grep -q 'minos 13.0'
+          test -f "$APP/Contents/Resources/LICENSE"
+          test -f "$APP/Contents/Resources/THIRD_PARTY_LICENSES.md"
+          hdiutil detach "$MNT" -quiet
+
+      # Optional: only runs when all Developer ID secrets are configured.
+      # NOTE: not executed yet (no secrets as of v1.0.5); verify on first real use.
+      - name: Developer ID signing & notarization
+        if: env.HAS_NOTARY == 'true'
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_P12_PASSWORD: ${{ secrets.MACOS_P12_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+        run: |
+          set -euo pipefail
+          APP="dist/GenshinBiliMac.app"
+          DMG="dist/GenshinBiliMac-${VERSION}-arm64.dmg"
+
+          echo "$MACOS_CERT_P12" | base64 -d > cert.p12
+          echo "$APPLE_NOTARY_KEY" | base64 -d > notary.p8
+
+          KEYCHAIN="gb-notary.keychain-db"
+          KCPWD="$(uuidgen)"
+          security create-keychain -p "$KCPWD" "$KEYCHAIN"
+          security list-keychain -d user -s "$KEYCHAIN" $(security list-keychain -d user | sed 's/"//g')
+          security import cert.p12 -k "$KEYCHAIN" -P "$MACOS_P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -k "$KCPWD" "$KEYCHAIN"
+          rm -f cert.p12
+
+          for f in \
+            "$APP/Contents/Frameworks/libMoltenVK.dylib" \
+            "$APP/Contents/Frameworks/libEGL.dylib" \
+            "$APP/Contents/Frameworks/libGLESv2.dylib" \
+            "$APP/Contents/MacOS/genshin-runtime" \
+            "$APP/Contents/MacOS/GenshinBiliMac"; do
+            codesign --force --options runtime --timestamp --sign "$MACOS_SIGN_IDENTITY" "$f"
+          done
+          codesign --force --options runtime --timestamp --sign "$MACOS_SIGN_IDENTITY" "$APP"
+          codesign --verify --deep --strict "$APP"
+
+          ditto -c -k --keepParent "$APP" app.zip
+          xcrun notarytool submit app.zip \
+            --key notary.p8 --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER" --wait
+          xcrun stapler staple "$APP"
+          rm -f app.zip
+
+          STG="build/dmg-notarized"
+          rm -rf "$STG" && mkdir -p "$STG"
+          cp -R "$APP" "$STG/"
+          ln -s /Applications "$STG/Applications"
+          cp "build/原神B服-安装说明.txt" "$STG/"
+          rm -f "$DMG" "${DMG}.sha256"
+          hdiutil create -volname "GenshinBiliMac ${VERSION}" -srcfolder "$STG" \
+            -ov -format UDZO -imagekey zlib-level=9 "$DMG"
+          xcrun notarytool submit "$DMG" \
+            --key notary.p8 --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER" --wait
+          xcrun stapler staple "$DMG"
+          rm -f notary.p8
+          (cd dist && shasum -a 256 "$(basename "$DMG")" > "$(basename "$DMG").sha256")
+
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dmg
+          if-no-files-found: error
+          path: |
+            dist/*.dmg
+            dist/*.dmg.sha256
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dmg
+          path: dist
+
+      - name: Create release with source archives
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euxo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+          if ! grep -q "$TAG" RELEASE_NOTES.md; then
+            echo "::warning::RELEASE_NOTES.md 未提及 $TAG —— 请确认发布说明已更新"
+          fi
+          git archive --format=tar.gz --prefix=GenshinBiliMac/ "$TAG" -o "dist/GenshinBiliMac-${VERSION}-source.tar.gz"
+          git archive --format=zip    --prefix=GenshinBiliMac/ "$TAG" -o "dist/GenshinBiliMac-${VERSION}-source.zip"
+          gh release create "$TAG" --verify-tag --latest \
+            --title "GenshinBiliMac $TAG" \
+            --notes-file RELEASE_NOTES.md \
+            "dist/GenshinBiliMac-${VERSION}-arm64.dmg" \
+            "dist/GenshinBiliMac-${VERSION}-arm64.dmg.sha256" \
+            "dist/GenshinBiliMac-${VERSION}-source.tar.gz" \
+            "dist/GenshinBiliMac-${VERSION}-source.zip"
