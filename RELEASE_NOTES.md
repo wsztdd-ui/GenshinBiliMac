@@ -1,37 +1,38 @@
-# GenshinBiliMac v1.0.5 — 《原神》B服 macOS Apple Silicon 原生启动器
+# GenshinBiliMac v1.0.6 — 《原神》B服 macOS Apple Silicon 原生启动器
 
 面向 **Apple Silicon（M1 / M2 / M3 / M4）Mac** 的《原神》哔哩哔哩服原生桌面启动器，基于开源 [Husk](https://github.com/Leviidev/Husk) ARM64 兼容层打造，零虚拟机直连 Metal GPU 与 AudioToolbox 音频。
 
 > **重要声明**：本发行版**不包含任何《原神》APK、游戏资源或账号数据**。请自行前往 [B站游戏中心](https://www.biligame.com/detail/?id=103496) 下载官方 Android ARM64 安装包。
 
-## v1.0.5 变更
+## v1.0.6 变更
 
-### 稳定性与兼容性
-- **补齐麦克风权限描述（`NSMicrophoneUsageDescription`）**：避免游戏内多人语音请求麦克风时触发 macOS TCC 闪退。
-- **持久化稳定启动窗口尺寸**：首次按屏幕适配后的尺寸会持久锁定，Dock 显隐或屏幕微调不再引起窗口尺寸漂移与重复着色器编译；可在「画质与操控」页点击「重新适配屏幕」重置。
-- **窗口 resize 处理**：非全屏下锁定启动尺寸防止画面与触控/WebView 错位，同时完整保留 `⌘F` 原生全屏并在全屏切换时自动同步比例。
-- **ANGLE 实验性二次确认与警告**：切换至 ANGLE 实验性渲染前增加明确提示，减少误触导致的长编译等待。
-- **Vulkan 顶点属性管线增强**：自动遍历全部 vertex binding 选择合法 stride 补全缺失属性，并在管线创建失败时输出详细诊断信息。
+### 合规与发布工程
+- **随包分发开源许可证全文**：应用包 `Contents/Resources/` 内现已随包附带 `LICENSE`、`THIRD_PARTY_LICENSES.md` 与 `licenses/` 第三方许可文本。
+- **GitHub Actions 自动化构建与发布**：正式启用 CI 自动构建 DMG、签名/版本/`minos 13.0`/许可证门禁校验与 Release 发布。
+- **公证与 Hardened Runtime 准备**：新增 `launcher/runtime.entitlements`（声明 `allow-jit`、`allow-unsigned-executable-memory`、`disable-library-validation`）专用于 `genshin-runtime`，并补齐可选 Developer ID 公证分支的 Keychain 解锁、DMG 签名与 `stapler validate` 校验。
 
-### 启动器体验与安全加固
-- **全量日志落盘与崩溃归档**：运行日志全量自动写入 `<数据目录>/logs/runtime-*.log`（自动轮转保留最近 20 份），异常退出自动保存 `crash-*.log`；支持一键打开日志目录与导出完整日志。
-- **深度 APK 校验**：直接解析 APK 内二进制 `AndroidManifest.xml`，精确识别包名（区分 B服 `com.miHoYo.ys.bilibili` 与官服/其他包名）、`versionName` 与 `versionCode`。
-- **环境变量白名单**：启动运行时仅继承必要系统环境变量与显式 `TL_*` 参数，不再透传宿主机敏感环境变量。
-- **数据目录安全校验**：禁止设为根目录、系统目录、家目录或常用顶层目录，清理缓存额外校验防符号链接越界。
-- **Downloads 权限引导**：自动扫描受 TCC 限制或超时时，提供一键前往「系统设置 → 文件与文件夹」授权及手动授权扫描目录（保存书签）。
-- **单实例保护**：重复打开启动器时自动聚焦已有窗口并退出新实例。
-- **体积瘦身约 12 MB**：移除 `java-runtime/` 中未使用的重复 `.dex` 文件。
-- **视网膜文案与渲染像素显示修正**：首页「2K 视网膜」更名为「视网膜高清（按屏幕上限）」，状态与设置页按物理屏幕上限精确显示实际渲染分辨率。
+### 渲染与运行时稳定性
+- **修复非 16:9 屏幕全屏拉伸**：新增 `HuskRootView`，在全屏或窗口比例不一致时保持 16:9 等比居中显示与黑边，触控及 WebView 坐标同步精准对齐。
+- **Vulkan 管线防护与诊断增强**：坏管线防护增加绘制热路径无锁原子快判，减少多线程录制锁竞争；`vkCreateGraphicsPipelines` 失败日志增强输出首个失败管线下标与 `min_st` / `max_st` 范围。
+- **异步信号安全退出**：`SIGTERM` / `SIGINT` 改用 GCD `DISPATCH_SOURCE_TYPE_SIGNAL` 处理，避免信号处理函数中调用非安全 API 导致退出挂起。
 
-## 已知问题
+### 启动器体验与安全
+- **崩溃日志完整性修复**：进程退出时先排空管道剩余输出再关闭日志文件并生成 `crash-*.log`，防止末尾崩溃栈丢失。
+- **主动停止误报修复**：新增 `userRequestedStop` 标志位，主动点击停止即使超时走 `SIGKILL` 也不再误报为异常崩溃。
+- **日志队列独占与 UTF-8 容错**：`logFileHandle` 收拢至单队列独占，日志流改用容错 UTF-8 解码，避免跨块多字节字符截断丢行。
+- **数据目录与锁文件加固**：`validateDataDir` 改为大小写不敏感匹配，单实例锁文件打开补齐 `O_CLOEXEC`。
+- **补丁脚本校验**：`scripts/apply-husk-patch.sh` 显式校验上游 Husk `HEAD == BASE_COMMIT`。
 
+## 已知问题与限制
+
+- **联机语音（麦克风）当前不支持**：当前音频兼容层仅实现音频输出，且默认通过 `TL_SKIP` 跳过腾讯 GME 语音库（`libgmesdk.so`、`libTencentGME.so`）；`NSMicrophoneUsageDescription` 仅作防 TCC 闪退兜底。
 - **ANGLE 实验性**仅用于排查，首次启动着色器编译很慢，日常请使用 Vulkan 或 Vulkan 兼容。
 - 应用为 ad-hoc 签名（未公证），首次打开仍需执行 `xattr -cr`。
 - 目前仅在 Apple Silicon + 最新 macOS 上实测，macOS 13–15 虽已按 `minos 13.0` 编译，仍建议旧系统用户反馈兼容性。
 
 ## 安装步骤
 
-1. 下载下方 `GenshinBiliMac-1.0.5-arm64.dmg`（仅需 Apple Silicon Mac，macOS 13.0+）。
+1. 下载下方 `GenshinBiliMac-1.0.6-arm64.dmg`（仅需 Apple Silicon Mac，macOS 13.0+）。
 2. 双击 DMG，将 `GenshinBiliMac.app`（显示名称：**原神 B服**）拖入 `Applications`。
 3. 首次打开若 macOS 提示"无法验证开发者"或"已损坏"，请在终端执行：
    ```bash
@@ -41,7 +42,7 @@
 
 ## 校验信息
 
-请配合同目录下的 `GenshinBiliMac-1.0.5-arm64.dmg.sha256` 使用 `shasum -a 256 -c GenshinBiliMac-1.0.5-arm64.dmg.sha256` 校验安装包完整性。
+请配合同目录下的 `GenshinBiliMac-1.0.6-arm64.dmg.sha256` 使用 `shasum -a 256 -c GenshinBiliMac-1.0.6-arm64.dmg.sha256` 校验安装包完整性。
 
 ## 免责声明
 

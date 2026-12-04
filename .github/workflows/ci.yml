@@ -104,6 +104,7 @@ jobs:
           otool -l "$APP/Contents/MacOS/genshin-runtime" | grep -q 'minos 13.0'
           test -f "$APP/Contents/Resources/LICENSE"
           test -f "$APP/Contents/Resources/THIRD_PARTY_LICENSES.md"
+          plutil -lint launcher/runtime.entitlements
           hdiutil detach "$MNT" -quiet
 
       # Optional: only runs when all Developer ID secrets are configured.
@@ -129,8 +130,17 @@ jobs:
 
           KEYCHAIN="gb-notary.keychain-db"
           KCPWD="$(uuidgen)"
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r kc; do
+            kc="${kc#"${kc%%[![:space:]]*}"}"
+            kc="${kc%\"}"
+            kc="${kc#\"}"
+            [ -n "$kc" ] && EXISTING_KEYCHAINS+=("$kc")
+          done < <(security list-keychains -d user)
           security create-keychain -p "$KCPWD" "$KEYCHAIN"
-          security list-keychain -d user -s "$KEYCHAIN" $(security list-keychain -d user | sed 's/"//g')
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KCPWD" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" "${EXISTING_KEYCHAINS[@]}"
           security import cert.p12 -k "$KEYCHAIN" -P "$MACOS_P12_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -k "$KCPWD" "$KEYCHAIN"
           rm -f cert.p12
@@ -139,10 +149,12 @@ jobs:
             "$APP/Contents/Frameworks/libMoltenVK.dylib" \
             "$APP/Contents/Frameworks/libEGL.dylib" \
             "$APP/Contents/Frameworks/libGLESv2.dylib" \
-            "$APP/Contents/MacOS/genshin-runtime" \
             "$APP/Contents/MacOS/GenshinBiliMac"; do
             codesign --force --options runtime --timestamp --sign "$MACOS_SIGN_IDENTITY" "$f"
           done
+          codesign --force --options runtime --timestamp \
+            --entitlements launcher/runtime.entitlements \
+            --sign "$MACOS_SIGN_IDENTITY" "$APP/Contents/MacOS/genshin-runtime"
           codesign --force --options runtime --timestamp --sign "$MACOS_SIGN_IDENTITY" "$APP"
           codesign --verify --deep --strict "$APP"
 
@@ -150,6 +162,7 @@ jobs:
           xcrun notarytool submit app.zip \
             --key notary.p8 --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER" --wait
           xcrun stapler staple "$APP"
+          xcrun stapler validate "$APP"
           rm -f app.zip
 
           STG="build/dmg-notarized"
@@ -160,9 +173,11 @@ jobs:
           rm -f "$DMG" "${DMG}.sha256"
           hdiutil create -volname "GenshinBiliMac ${VERSION}" -srcfolder "$STG" \
             -ov -format UDZO -imagekey zlib-level=9 "$DMG"
+          codesign --force --timestamp --sign "$MACOS_SIGN_IDENTITY" "$DMG"
           xcrun notarytool submit "$DMG" \
             --key notary.p8 --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER" --wait
           xcrun stapler staple "$DMG"
+          xcrun stapler validate "$DMG"
           rm -f notary.p8
           (cd dist && shasum -a 256 "$(basename "$DMG")" > "$(basename "$DMG").sha256")
 

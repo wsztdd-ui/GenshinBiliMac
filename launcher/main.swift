@@ -383,6 +383,7 @@ final class GenshinLauncherState: ObservableObject {
     private var isLoading = true
     private var scanToken = 0
     private var dataSizeToken = 0
+    private var userRequestedStop: Bool = false
 
     init() {
         self.gpuName = MTLCreateSystemDefaultDevice()?.name ?? "Apple Silicon GPU"
@@ -498,12 +499,16 @@ final class GenshinLauncherState: ObservableObject {
             appBundlePath
         ]
 
+        let forbiddenExactLower = Set(forbiddenExact.map { $0.lowercased() })
+        let forbiddenPrefixesLower = forbiddenPrefixes.map { $0.lowercased() }
+
         for candidate in [normalized, resolved] {
-            if forbiddenExact.contains(candidate) {
+            let lower = candidate.lowercased()
+            if forbiddenExactLower.contains(lower) {
                 return "出于安全保护，不能直接将根目录、系统目录或用户主/常用目录设为数据目录（建议在其中新建专用子目录，例如 .../GenshinData）。"
             }
-            for prefix in forbiddenPrefixes {
-                if candidate == prefix || candidate.hasPrefix(prefix.hasSuffix("/") ? prefix : prefix + "/") {
+            for prefix in forbiddenPrefixesLower {
+                if lower == prefix || lower.hasPrefix(prefix.hasSuffix("/") ? prefix : prefix + "/") {
                     return "不能将系统目录或应用自身包内路径设为数据目录。"
                 }
             }
@@ -1036,43 +1041,80 @@ final class GenshinLauncherState: ObservableObject {
         let fileURL = dirURL.appendingPathComponent("runtime-\(Self.fileTimestampNow()).log")
         fm.createFile(atPath: fileURL.path, contents: nil)
         guard let fh = try? FileHandle(forWritingTo: fileURL) else { return nil }
-        self.logFileHandle = fh
 
-        let initialText = headerLines.joined(separator: "\n") + "\n"
-        if let data = initialText.data(using: .utf8) {
-            logFileQueue.async {
-                try? fh.write(contentsOf: data)
+        let initialData = (headerLines.joined(separator: "\n") + "\n").data(using: .utf8)
+        logFileQueue.async { [weak self] in
+            guard let self else {
+                try? fh.close()
+                return
+            }
+            if let prev = self.logFileHandle {
+                try? prev.synchronize()
+                try? prev.close()
+            }
+            self.logFileHandle = fh
+            if let initialData {
+                try? fh.write(contentsOf: initialData)
             }
         }
         return fileURL.path
     }
 
     private func writeRawLogToFile(_ data: Data) {
-        guard let fh = logFileHandle, !data.isEmpty else { return }
-        logFileQueue.async {
+        guard !data.isEmpty else { return }
+        logFileQueue.async { [weak self] in
+            guard let fh = self?.logFileHandle else { return }
             try? fh.write(contentsOf: data)
         }
     }
 
     private func writeLinesToLogFile(_ lines: [String]) {
-        guard let fh = logFileHandle, !lines.isEmpty else { return }
+        guard !lines.isEmpty else { return }
         let text = lines.joined(separator: "\n") + "\n"
         guard let data = text.data(using: .utf8) else { return }
-        logFileQueue.async {
+        logFileQueue.async { [weak self] in
+            guard let fh = self?.logFileHandle else { return }
             try? fh.write(contentsOf: data)
         }
     }
 
-    private func closeRuntimeLogFile(saveCrashCopy: Bool, exitStatus: Int32, terminationReason: Process.TerminationReason) {
-        let fh = self.logFileHandle
+    private func closeRuntimeLogFile(
+        drainHandle: FileHandle? = nil,
+        footerLines: [String] = [],
+        saveCrashCopy: Bool,
+        exitStatus: Int32,
+        terminationReason: Process.TerminationReason,
+        completion: (([String]) -> Void)? = nil
+    ) {
         let logPath = self.currentLogFilePath
         let logsDir = self.logsDirPath
-        self.logFileHandle = nil
 
-        logFileQueue.async {
-            if let fh {
+        logFileQueue.async { [weak self] in
+            var tailLines: [String] = []
+            if let drainHandle {
+                let tailData = drainHandle.readDataToEndOfFile()
+                if !tailData.isEmpty {
+                    if let fh = self?.logFileHandle {
+                        try? fh.write(contentsOf: tailData)
+                    }
+                    let tailText = String(decoding: tailData, as: UTF8.self)
+                    tailLines = tailText.components(separatedBy: .newlines)
+                }
+            }
+            if !footerLines.isEmpty,
+               let footerData = (footerLines.joined(separator: "\n") + "\n").data(using: .utf8),
+               let fh = self?.logFileHandle {
+                try? fh.write(contentsOf: footerData)
+            }
+            if let fh = self?.logFileHandle {
                 try? fh.synchronize()
                 try? fh.close()
+                self?.logFileHandle = nil
+            }
+            if let completion {
+                DispatchQueue.main.async {
+                    completion(tailLines)
+                }
             }
             guard saveCrashCopy, let logPath else { return }
             let crashURL = URL(fileURLWithPath: logsDir, isDirectory: true)
@@ -1198,6 +1240,7 @@ final class GenshinLauncherState: ObservableObject {
         launchedHeight = launchH
         lastExitStatus = nil
         elapsedSeconds = 0
+        userRequestedStop = false
 
         let fh = pipe.fileHandleForReading
         fh.readabilityHandler = { [weak self] handle in
@@ -1207,32 +1250,43 @@ final class GenshinLauncherState: ObservableObject {
                 return
             }
             self?.writeRawLogToFile(data)
-            if let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .ascii) {
-                let parts = text.components(separatedBy: .newlines)
-                DispatchQueue.main.async { self?.appendLogs(parts) }
-            }
+            let text = String(decoding: data, as: UTF8.self)
+            let parts = text.components(separatedBy: .newlines)
+            DispatchQueue.main.async { self?.appendLogs(parts) }
         }
 
         proc.terminationHandler = { [weak self] p in
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.outputPipe?.fileHandleForReading.readabilityHandler = nil
+                let readHandle = self.outputPipe?.fileHandleForReading
+                readHandle?.readabilityHandler = nil
+                self.outputPipe = nil
                 self.isRunning = false
                 self.timer?.invalidate()
                 self.timer = nil
                 self.lastExitStatus = p.terminationStatus
-                let normalExit = p.terminationStatus == 0 || (p.terminationReason == .uncaughtSignal && p.terminationStatus == SIGTERM)
+                let wasUserStop = self.userRequestedStop
+                self.userRequestedStop = false
+                let normalExit = wasUserStop || p.terminationStatus == 0 || (p.terminationReason == .uncaughtSignal && p.terminationStatus == SIGTERM)
                 if normalExit {
                     self.statusText = "原神已正常退出"
                 } else {
                     self.statusText = "进程异常退出（退出码 \(p.terminationStatus)），已保存崩溃日志"
                 }
                 let footer = ["", "=== 进程结束 (status=\(p.terminationStatus), reason=\(p.terminationReason == .uncaughtSignal ? "signal" : "exit")) ==="]
-                self.appendLogs(footer)
-                self.writeLinesToLogFile(footer)
-                self.closeRuntimeLogFile(saveCrashCopy: !normalExit, exitStatus: p.terminationStatus, terminationReason: p.terminationReason)
                 self.process = nil
-                self.refreshDataDirSize()
+                self.closeRuntimeLogFile(
+                    drainHandle: readHandle,
+                    footerLines: footer,
+                    saveCrashCopy: !normalExit,
+                    exitStatus: p.terminationStatus,
+                    terminationReason: p.terminationReason
+                ) { [weak self] tailLines in
+                    guard let self else { return }
+                    if !tailLines.isEmpty { self.appendLogs(tailLines) }
+                    self.appendLogs(footer)
+                    self.refreshDataDirSize()
+                }
             }
         }
 
@@ -1246,6 +1300,7 @@ final class GenshinLauncherState: ObservableObject {
             }
         } catch {
             fh.readabilityHandler = nil
+            self.outputPipe = nil
             closeRuntimeLogFile(saveCrashCopy: false, exitStatus: -1, terminationReason: .exit)
             alertMessage = "启动失败：\(error.localizedDescription)"
         }
@@ -1253,6 +1308,7 @@ final class GenshinLauncherState: ObservableObject {
 
     func stop() {
         guard let proc = process, proc.isRunning else { return }
+        userRequestedStop = true
         statusText = "正在退出原神..."
         proc.terminate()
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak proc] in
@@ -2212,7 +2268,7 @@ final class SingleInstanceGuard {
             ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         try? FileManager.default.createDirectory(at: caches, withIntermediateDirectories: true)
         let lockPath = caches.appendingPathComponent("\(bundleId).lock").path
-        let fd = open(lockPath, O_CREAT | O_RDWR, 0o600)
+        let fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         if fd >= 0 {
             if flock(fd, LOCK_EX | LOCK_NB) != 0 {
                 close(fd)

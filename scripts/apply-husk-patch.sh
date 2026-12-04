@@ -19,7 +19,13 @@ else
   echo "==> Cloning Leviidev/Husk ($BASE_COMMIT)..."
   git clone --depth 1 "$UPSTREAM_URL" "$VENDOR_HUSK"
   git -C "$VENDOR_HUSK" fetch --depth 1 origin "$BASE_COMMIT" || true
-  git -C "$VENDOR_HUSK" checkout --force "$BASE_COMMIT" || true
+  git -C "$VENDOR_HUSK" checkout --force "$BASE_COMMIT"
+fi
+
+ACTUAL_HEAD="$(git -C "$VENDOR_HUSK" rev-parse HEAD)"
+if [ "$ACTUAL_HEAD" != "$BASE_COMMIT" ]; then
+  echo "ERROR: Husk HEAD ($ACTUAL_HEAD) does not match expected BASE_COMMIT ($BASE_COMMIT)." >&2
+  exit 1
 fi
 
 echo "==> Applying patches/husk-mac.patch..."

@@ -15,8 +15,9 @@
 - **自动识别 B服安装包**：打开后自动扫描「下载」目录中的 `ys_*.apk`，并快速校验 `lib/arm64-v8a/libyuanshen.so` 与版本信息；也支持拖拽 `.apk` 或一键跳转 B站游戏中心下载页。
 - **零虚拟机、原生 ARM64 + Metal 渲染**：
   - **Vulkan 1.2（MoltenVK → Metal，默认）**：完整支持延迟渲染、XeGTAO 计算着色器与体积云。
-  - **OpenGL ES 3.0（ANGLE → Metal，兼容备用）**：遇到图形异常时可一键切换。
-- **灵活画质与显示**：一键切换 流畅省电 (720p) / 高清均衡 (900p) / 1080P / 2K 视网膜 (720p×2x Retina) / 自定义分辨率，支持全屏启动与 `⌘F` 随时切换。
+  - **Vulkan 兼容（关闭零拷贝）**：遇到画面或零拷贝异常时的优先兼容备选。
+  - **OpenGL ES 3.0（ANGLE → Metal，实验性）**：仅用于排查，首次启动着色器编译耗时较长。
+- **灵活画质与显示**：一键切换 流畅省电 (720p) / 高清均衡 (900p) / 1080P / 视网膜高清 (按屏幕上限适配) / 自定义分辨率，支持全屏启动与 `⌘F` 随时切换。
 - **原生声音、键鼠与手柄**：
   - 48 kHz 立体声 AudioToolbox 原生音频输出（支持一键静音）。
   - 内置原神专属键鼠游玩模式（`Tab` / `F1` 切换）与视角灵敏度调节。
@@ -47,7 +48,7 @@
 
 ## 安装与使用
 
-1. 从 [Releases](../../releases) 下载 `GenshinBiliMac-1.0.5-arm64.dmg`。
+1. 从 [Releases](../../releases) 下载 `GenshinBiliMac-1.0.6-arm64.dmg`。
 2. 双击打开 DMG，将 `GenshinBiliMac.app`（显示名称：**原神 B服**）拖入 `Applications`（应用程序）。
 3. **首次打开解除隔离属性**（开源自签名应用未购买 Apple 开发者公证）：
    ```bash
@@ -104,6 +105,14 @@ cp ./vendor/Husk/src/java-framework/build/husk-framework.dex runtime/
 # 3. 放入 runtime/java-runtime、runtime/android-system 后一键构建并打包 DMG
 ./scripts/build-dmg.sh
 ```
+
+---
+
+## 已知限制
+
+- **联机语音（麦克风）当前不支持**：当前音频兼容层仅实现音频输出，且默认通过 `TL_SKIP` 跳过腾讯 GME 语音库（`libgmesdk.so`、`libTencentGME.so`）；`NSMicrophoneUsageDescription` 仅作防 TCC 闪退兜底。
+- **开源版默认采用 ad-hoc 自签名**：未配置 Apple Developer 公证前，首次安装打开需在终端执行 `xattr -cr /Applications/GenshinBiliMac.app`。
+- **系统版本覆盖**：二进制均以 `minos 13.0` 构建，目前仅在最新 macOS 上完成实机验证，macOS 13–15 尚未在真机上完整实测。
 
 ---
 

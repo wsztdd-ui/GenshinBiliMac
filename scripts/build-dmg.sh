@@ -7,8 +7,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 WORKSPACE_ROOT="$(cd "$REPO_ROOT/.." && pwd)"
 
-VERSION="${VERSION:-1.0.5}"
-BUILD_NUM="${BUILD_NUM:-6}"
+VERSION="${VERSION:-1.0.6}"
+BUILD_NUM="${BUILD_NUM:-7}"
 APP_NAME="GenshinBiliMac"
 
 # Locate source components

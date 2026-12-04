@@ -608,7 +608,7 @@ index 0b05003..df39023 100644
      tl_ld_init(main_lib);
      onload_fn onload = (onload_fn)tl_ld_sym(main_lib, "JNI_OnLoad");
 diff --git a/src/translation-layer-next/husk-tl-vulkan.m b/src/translation-layer-next/husk-tl-vulkan.m
-index 157e2ee..d030021 100644
+index 157e2ee..498b52c 100644
 --- a/src/translation-layer-next/husk-tl-vulkan.m
 +++ b/src/translation-layer-next/husk-tl-vulkan.m
 @@ -70,6 +70,8 @@ static void vk_load(void)
@@ -662,7 +662,7 @@ index 157e2ee..d030021 100644
      if (!g_real_gpdf) g_real_gpdf = (pfn_get_features)V.gipa(instance, "vkGetPhysicalDeviceFeatures");
      if (!g_real_gpdf2) g_real_gpdf2 = (pfn_get_features2)V.gipa(instance, "vkGetPhysicalDeviceFeatures2");
      if (!g_real_gpdf2khr) g_real_gpdf2khr = (pfn_get_features2)V.gipa(instance, "vkGetPhysicalDeviceFeatures2KHR");
-@@ -696,6 +726,259 @@ static void resolve_feature_hooks(void *instance)
+@@ -696,6 +726,292 @@ static void resolve_feature_hooks(void *instance)
      if (!g_real_mem_props2khr) g_real_mem_props2khr = (void (*)(void *, vk_mem_props2 *))V.gipa(instance, "vkGetPhysicalDeviceMemoryProperties2KHR");
  }
  
@@ -675,6 +675,7 @@ index 157e2ee..d030021 100644
 +#define BAD_CMD_SLOTS 128
 +static struct { void *cmd; uint8_t bad_mask; } g_bad_cmd[BAD_CMD_SLOTS];
 +static pthread_mutex_t g_bad_cmd_mu = PTHREAD_MUTEX_INITIALIZER;
++static atomic_int g_bad_cmd_count = 0;
 +
 +static void bad_cmd_set(void *cmd, uint32_t bp, bool bad)
 +{
@@ -687,27 +688,44 @@ index 157e2ee..d030021 100644
 +        if (!g_bad_cmd[i].cmd && free_i < 0) free_i = i;
 +    }
 +    if (hit_i >= 0) {
-+        if (bad) g_bad_cmd[hit_i].bad_mask |= bit;
-+        else { g_bad_cmd[hit_i].bad_mask &= (uint8_t)~bit; if (!g_bad_cmd[hit_i].bad_mask) g_bad_cmd[hit_i].cmd = NULL; }
++        uint8_t prev_mask = g_bad_cmd[hit_i].bad_mask;
++        if (bad) {
++            g_bad_cmd[hit_i].bad_mask |= bit;
++        } else {
++            g_bad_cmd[hit_i].bad_mask &= (uint8_t)~bit;
++            if (!g_bad_cmd[hit_i].bad_mask) {
++                g_bad_cmd[hit_i].cmd = NULL;
++                if (prev_mask) atomic_fetch_sub_explicit(&g_bad_cmd_count, 1, memory_order_relaxed);
++            }
++        }
 +    } else if (bad) {
 +        int idx = free_i >= 0 ? free_i : (int)(((uintptr_t)cmd >> 4) % BAD_CMD_SLOTS);
++        bool was_empty = (g_bad_cmd[idx].cmd == NULL || g_bad_cmd[idx].bad_mask == 0);
 +        g_bad_cmd[idx].cmd = cmd;
 +        g_bad_cmd[idx].bad_mask = bit;
++        if (was_empty) atomic_fetch_add_explicit(&g_bad_cmd_count, 1, memory_order_relaxed);
 +    }
 +    pthread_mutex_unlock(&g_bad_cmd_mu);
 +}
 +
 +static void bad_cmd_clear_all(void *cmd)
 +{
-+    if (!cmd) return;
++    if (!cmd || atomic_load_explicit(&g_bad_cmd_count, memory_order_relaxed) == 0) return;
 +    pthread_mutex_lock(&g_bad_cmd_mu);
-+    for (int i = 0; i < BAD_CMD_SLOTS; i++) if (g_bad_cmd[i].cmd == cmd) { g_bad_cmd[i].cmd = NULL; g_bad_cmd[i].bad_mask = 0; break; }
++    for (int i = 0; i < BAD_CMD_SLOTS; i++) {
++        if (g_bad_cmd[i].cmd == cmd) {
++            if (g_bad_cmd[i].bad_mask) atomic_fetch_sub_explicit(&g_bad_cmd_count, 1, memory_order_relaxed);
++            g_bad_cmd[i].cmd = NULL;
++            g_bad_cmd[i].bad_mask = 0;
++            break;
++        }
++    }
 +    pthread_mutex_unlock(&g_bad_cmd_mu);
 +}
 +
 +static bool bad_cmd_is(void *cmd, uint32_t bp)
 +{
-+    if (!cmd || bp > 1) return false;
++    if (!cmd || bp > 1 || atomic_load_explicit(&g_bad_cmd_count, memory_order_relaxed) == 0) return false;
 +    uint8_t bit = (uint8_t)(1u << bp);
 +    bool r = false;
 +    pthread_mutex_lock(&g_bad_cmd_mu);
@@ -792,12 +810,27 @@ index 157e2ee..d030021 100644
 +    if (r != VK_SUCCESS) {
 +        static atomic_int said;
 +        if (atomic_fetch_add(&said, 1) < 20) {
-+            const vk_vertex_input_ci *vi0 = (const vk_vertex_input_ci *)src[0].pVertexInputState;
-+            uint32_t bc = vi0 ? vi0->vertexBindingDescriptionCount : 0;
-+            uint32_t ac = vi0 ? vi0->vertexAttributeDescriptionCount : 0;
-+            uint32_t st0 = (vi0 && bc > 0 && vi0->pVertexBindingDescriptions) ? vi0->pVertexBindingDescriptions[0].stride : 0;
-+            tl_log_line("vulkan: vkCreateGraphicsPipelines(count=%u) -> %d (vi=%p binds=%u attrs=%u stride0=%u)",
-+                        count, r, (const void *)vi0, bc, ac, st0);
++            uint32_t fi = 0;
++            if (pipes) {
++                for (uint32_t i = 0; i < count; i++) {
++                    if (pipes[i] == 0) { fi = i; break; }
++                }
++            }
++            const vk_vertex_input_ci *vi_f = (const vk_vertex_input_ci *)src[fi].pVertexInputState;
++            uint32_t bc = vi_f ? vi_f->vertexBindingDescriptionCount : 0;
++            uint32_t ac = vi_f ? vi_f->vertexAttributeDescriptionCount : 0;
++            uint32_t st0 = (vi_f && bc > 0 && vi_f->pVertexBindingDescriptions) ? vi_f->pVertexBindingDescriptions[0].stride : 0;
++            uint32_t min_st = (bc > 0 && vi_f->pVertexBindingDescriptions) ? st0 : 0;
++            uint32_t max_st = min_st;
++            if (vi_f && vi_f->pVertexBindingDescriptions) {
++                for (uint32_t b = 1; b < bc; b++) {
++                    uint32_t s = vi_f->pVertexBindingDescriptions[b].stride;
++                    if (s < min_st) min_st = s;
++                    if (s > max_st) max_st = s;
++                }
++            }
++            tl_log_line("vulkan: vkCreateGraphicsPipelines(count=%u, fail_idx=%u) -> %d (vi=%p binds=%u attrs=%u stride0=%u min_st=%u max_st=%u)",
++                        count, fi, r, (const void *)vi_f, bc, ac, st0, min_st, max_st);
 +        }
 +    }
 +    for (uint32_t i = 0; i < count; i++) free(abuf[i]);
@@ -922,7 +955,7 @@ index 157e2ee..d030021 100644
  static void *w_vkGetInstanceProcAddr(void *instance, const char *name);
  static void *w_vkGetDeviceProcAddr(void *device, const char *name);
  
-@@ -708,6 +991,9 @@ static void resolve_feature_hooks(void *instance)
+@@ -708,6 +1024,9 @@ static void resolve_feature_hooks(void *instance)
      { "vkQueuePresentKHR", w_vkQueuePresentKHR },
      { "vkCreateSwapchainKHR", w_vkCreateSwapchainKHR },
      { "vkAcquireNextImageKHR", w_vkAcquireNextImageKHR },
@@ -932,7 +965,7 @@ index 157e2ee..d030021 100644
      { "vkGetPhysicalDeviceFeatures", w_vkGetPhysicalDeviceFeatures },
      { "vkGetPhysicalDeviceFeatures2", w_vkGetPhysicalDeviceFeatures2 },
      { "vkGetPhysicalDeviceFeatures2KHR", w_vkGetPhysicalDeviceFeatures2KHR },
-@@ -719,6 +1005,18 @@ static void resolve_feature_hooks(void *instance)
+@@ -719,6 +1038,18 @@ static void resolve_feature_hooks(void *instance)
      { "vkCmdBindVertexBuffers", w_vkCmdBindVertexBuffers },
      { "vkCmdBindVertexBuffers2", w_vkCmdBindVertexBuffers2 },
      { "vkCmdBindVertexBuffers2EXT", w_vkCmdBindVertexBuffers2EXT },
@@ -953,10 +986,10 @@ index 157e2ee..d030021 100644
  static void *overridden(const char *name)
 diff --git a/tools/javaapp-window.m b/tools/javaapp-window.m
 new file mode 100644
-index 0000000..8acb5f7
+index 0000000..9e510a5
 --- /dev/null
 +++ b/tools/javaapp-window.m
-@@ -0,0 +1,989 @@
+@@ -0,0 +1,1037 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * Interactive macOS arm64 Cocoa window for Husk's Java runtime (javaapp).
@@ -1088,14 +1121,8 @@ index 0000000..8acb5f7
 +static __weak NSWindow *g_main_win;
 +static atomic_bool g_play_mode = false;
 +static atomic_bool g_pad_connected = false;
-+
-+static void on_terminate(int sig)
-+{
-+    (void)sig;
-+    CGAssociateMouseAndMouseCursorPosition(true);
-+    fflush(stderr);
-+    _exit(0);
-+}
++static dispatch_source_t g_sigterm_src = nil;
++static dispatch_source_t g_sigint_src = nil;
 +
 +static void mkdir_p(const char *path)
 +{
@@ -1799,6 +1826,46 @@ index 0000000..8acb5f7
 +}
 +@end
 +
++@interface HuskRootView : NSView
++@property (nonatomic, weak) HuskGameView *gameView;
++@property (nonatomic, weak) HuskScreenView *screenView;
++@property (nonatomic, weak) PassThroughWebContainer *webContainer;
++@end
++@implementation HuskRootView
++- (CALayer *)makeBackingLayer
++{
++    CALayer *l = [CALayer layer];
++    l.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
++    return l;
++}
++- (BOOL)wantsUpdateLayer { return YES; }
++- (BOOL)isFlipped { return YES; }
++- (void)layout
++{
++    [super layout];
++    NSRect b = self.bounds;
++    if (b.size.width <= 0 || b.size.height <= 0 || g_win_w <= 0 || g_win_h <= 0) return;
++    double targetRatio = (double)g_win_w / (double)g_win_h;
++    double boundsRatio = (double)b.size.width / (double)b.size.height;
++    NSRect contentFrame = b;
++    if (fabs(boundsRatio - targetRatio) >= 0.002) {
++        if (boundsRatio > targetRatio) {
++            CGFloat cw = floor(b.size.height * targetRatio);
++            contentFrame = NSMakeRect(floor((b.size.width - cw) * 0.5), 0, cw, b.size.height);
++        } else {
++            CGFloat ch = floor(b.size.width / targetRatio);
++            contentFrame = NSMakeRect(0, floor((b.size.height - ch) * 0.5), b.size.width, ch);
++        }
++    }
++    if (self.gameView) self.gameView.frame = contentFrame;
++    if (self.screenView) {
++        self.screenView.frame = contentFrame;
++        [self.screenView syncDisplayScaleForCurrentBounds];
++    }
++    if (self.webContainer) self.webContainer.frame = contentFrame;
++}
++@end
++
 +@interface AppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate>
 +@property (nonatomic, weak) HuskScreenView *screen;
 +@property (nonatomic, assign) NSSize lockedWindowFrameSize;
@@ -1831,23 +1898,23 @@ index 0000000..8acb5f7
 +    self.lockedWindowFrameSize = w.frame.size;
 +    g_main_win = w;
 +
-+    NSView *root = [[NSView alloc] initWithFrame:r];
++    HuskRootView *root = [[HuskRootView alloc] initWithFrame:r];
 +    root.wantsLayer = YES;
 +    root.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 +
 +    HuskGameView *game = [[HuskGameView alloc] initWithFrame:r];
 +    game.wantsLayer = YES;
-+    game.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 +
 +    HuskScreenView *screen = [[HuskScreenView alloc] initWithFrame:r];
 +    screen.wantsLayer = YES;
-+    screen.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 +
 +    PassThroughWebContainer *web = [[PassThroughWebContainer alloc] initWithFrame:r];
-+    web.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 +
 +    screen.gameView = game;
 +    screen.webContainer = web;
++    root.gameView = game;
++    root.screenView = screen;
++    root.webContainer = web;
 +    self.screen = screen;
 +    [root addSubview:game];
 +    [root addSubview:screen positioned:NSWindowAbove relativeTo:game];
@@ -1923,8 +1990,22 @@ index 0000000..8acb5f7
 +        struct sigaction sa; memset(&sa, 0, sizeof(sa));
 +        sa.sa_sigaction = on_crash; sa.sa_flags = SA_SIGINFO | SA_ONSTACK; sigemptyset(&sa.sa_mask);
 +        sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL); sigaction(SIGILL, &sa, NULL); sigaction(SIGTRAP, &sa, NULL); sigaction(SIGABRT, &sa, NULL);
-+        signal(SIGTERM, on_terminate);
-+        signal(SIGINT, on_terminate);
++        signal(SIGTERM, SIG_IGN);
++        signal(SIGINT, SIG_IGN);
++        g_sigterm_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
++        dispatch_source_set_event_handler(g_sigterm_src, ^{
++            CGAssociateMouseAndMouseCursorPosition(true);
++            fflush(stderr);
++            _exit(0);
++        });
++        dispatch_resume(g_sigterm_src);
++        g_sigint_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, dispatch_get_main_queue());
++        dispatch_source_set_event_handler(g_sigint_src, ^{
++            CGAssociateMouseAndMouseCursorPosition(true);
++            fflush(stderr);
++            _exit(0);
++        });
++        dispatch_resume(g_sigint_src);
 +
 +        g_apk = [NSString stringWithUTF8String:argv[1]];
 +        if (argc >= 4) { g_win_w = atoi(argv[2]); g_win_h = atoi(argv[3]); }
